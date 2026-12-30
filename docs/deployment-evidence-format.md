@@ -159,6 +159,94 @@ previous release may be considered under the existing protected process.
 
 ## Offline rollback simulation
 
+### Original proof from the S3 test archive
+
+The [reader](../scripts/ci/rollback_evidence.py) takes a private local directory
+containing exactly `candidate.tar.gz`, `proof.zip`, `proof.zip.sha256`, `commit.pack`
+and `SHA256SUMS`. Supply the exact target and Main Full run/attempt, plus the
+SHA-256 digests of the proof ZIP and inventory recorded outside the download.
+The sidecar is checked but cannot replace either pin. The reader verifies the
+original package against the isolated Git pack and passes the receipt and image
+authority to the same validator as the protected rollback workflow.
+
+Use Python 3.11 from the trusted checkout. Run the following in Bash with
+the paths, identities and digests set from the reviewed transfer record.
+
+```bash
+reader=(python3.11 -I -B -S scripts/tests/simulate_archived_rollback.py
+  --directory "$PRIVATE_SET" --target-sha "$COMMIT"
+  --source-ci-run-id "$CI_RUN" --source-ci-run-attempt "$ATTEMPT"
+  --proof-sha256 "$PROOF_PIN" --inventory-sha256 "$INVENTORY_PIN")
+"${reader[@]}" --host-snapshot "$SNAPSHOT" --snapshot-sha256 "$SNAPSHOT_PIN"
+```
+
+The capture comparison requires two completed activation requests and their
+receipts. It rejects a different canonical previous SHA, missing markers,
+synthetic records and mismatched retained metadata. A matching capture reports
+`historical-snapshot-match-only`. Other histories, including a current release
+entered by rollback, need separate review. No matching activation is inferred
+from preparation, even if the archive is intact.
+
+For an independent test of the controller, explicitly assume a past activation
+and a fictitious successor. This command needs the exact commit in the local
+Git database and an expected unchanged migration head. Never interpret a
+synthetic pass as overriding a rejected capture.
+
+```bash
+"${reader[@]}" --synthetic-previous-db "$REVISION"
+```
+
+This separate mode stages local Git blobs as data in a private temporary
+directory. It uses the repository controller for candidate verification, the
+rollback request, mutation lock, worker, receipt, ledger swap and replay.
+The previous activation, successor, runtime, backups, dispatcher and engine
+are simulated. Two negative cases must leave the ledger unchanged before
+the successful case runs. Results are marked `synthetic-previous-only`.
+Neither mode talks to S3, GitHub or the host, issues approval, or provides
+a production fallback when Actions artifacts expire. Both modes require
+independent live checks and authorization before any real rollback.
+
+### Rehearsal with a reviewed original
+
+For a [signed offline review](deployment-evidence-retention.md#offline-review-decisions)
+replace **both** manual archive hashes with the index, policy, policy pin
+and independent head. These modes are mutually exclusive. The signed reader
+will never retry with manual hashes.
+
+```bash
+python3.11 -I -B -S scripts/tests/simulate_archived_rollback.py \
+  --directory "$PRIVATE_SET" --target-sha "$COMMIT" \
+  --source-ci-run-id "$CI_RUN" --source-ci-run-attempt "$ATTEMPT" \
+  --review-index "$INDEX" --review-policy "$POLICY" \
+  --review-policy-sha256 "$POLICY_PIN" --review-head "$HEAD_PIN" \
+  --host-snapshot "$SNAPSHOT" --snapshot-sha256 "$SNAPSHOT_PIN"
+```
+
+The tool verifies every decision and rechecks the exact archive, then holds
+a shared lock for the short simulation. It rechecks record bytes and the
+decision deadline at controller checks and before returning success. An
+offline review cannot override the captured ledger, activation history,
+database checks, or a denied operation. Manual pins always return
+`review_mode=unreviewed-pins` on success. All modes lack live authority.
+
+For a disposable integration test only, use the following command. It
+creates and removes two temporary test keys and a test history, checks
+valid and rejected decisions, simulates a prior activation, revokes the
+test approval and tries both the old and new checkpoints. An optional
+`--expect-not-previous "$SNAPSHOT" --snapshot-sha256 "$SNAPSHOT_PIN"`
+requires the captured ledger to reject this candidate as its previous release.
+This negative fixture cannot count as a successful historical rollback.
+
+```bash
+python3.11 -I -B -S scripts/tests/rehearse_review.py \
+  --directory "$PRIVATE_SET" --target-sha "$COMMIT" \
+  --source-ci-run-id "$CI_RUN" --source-ci-run-attempt "$ATTEMPT" \
+  --proof-sha256 "$PROOF_PIN" --inventory-sha256 "$INVENTORY_PIN" \
+  --synthetic-previous-db "$REVISION"
+```
+
+### Reconstructed historical proofs
+
 The [snapshot simulator](../scripts/tests/simulate_reconstructed_rollback.py)
 uses both pinned captures. It runs the offline CLI for each full commit
 using the source CI identity in its captured activation receipt. It compares
@@ -217,7 +305,9 @@ synthetic CI and image records including one full CLI exercise with a real
 local Git archive. To cover the writer, collector and workflow contracts as
 well, run the following from the repository root with pytest and PyYAML
 already installed. These tests use a local Git checkout and simulated API
-responses. They need no private evidence or access to GitHub or production.
+responses. The review tests need a POSIX system and `/usr/bin/ssh-keygen`
+with `-Y sign` and `-Y verify`. They use disposable keys. They need no
+private evidence, personal SSH keys or access to GitHub or production.
 
 ```sh
 python3.11 -I -B -m pytest -q -p no:cacheprovider --confcutdir=scripts/tests \
@@ -225,6 +315,10 @@ python3.11 -I -B -m pytest -q -p no:cacheprovider --confcutdir=scripts/tests \
   scripts/tests/test_deployment_run_evidence.py \
   scripts/tests/test_build_deployment_evidence.py \
   scripts/tests/test_archive_deployment_evidence.py \
+  scripts/tests/test_deployment_review.py \
+  scripts/tests/test_review_cli.py \
+  scripts/tests/test_review_signatures.py \
+  scripts/tests/test_rollback_evidence.py \
   scripts/tests/test_deployment_s3.py \
   scripts/tests/test_candidate_evidence_workflows.py
 ```

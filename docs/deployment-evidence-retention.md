@@ -196,6 +196,120 @@ changes to recorded history, including removal of its last entry. A copy on the
 same device cannot protect against loss of the device. The following controls
 are still required before adopting the vault as production authority.
 
+## Offline review decisions
+
+The [review tool](../scripts/ci/review_deployment_evidence.py) accepts only
+`offline-test` decisions for the original, five-object candidate format. Use a
+new, private index outside the checkout, separate from all vaults and captures.
+The test policy is a JSON object of the following shape. Replace each example
+key with a separate, bare Ed25519 test public key, without a comment.
+
+```json
+{
+  "schema_version": 1,
+  "scope": "offline-test",
+  "repository": "NTHU-Physics-SA-IT/PhysArchive",
+  "signers": {
+    "intake-a": {"role": "intake", "key": "ssh-ed25519 REPLACE_WITH_INTAKE_TEST_KEY"},
+    "review-b": {"role": "reviewer", "key": "ssh-ed25519 REPLACE_WITH_REVIEW_TEST_KEY"}
+  }
+}
+```
+
+Pin the exact policy file's SHA-256 outside the index. Each reviewer must
+obtain the latest checkpoint and publication hashes from independent records.
+Never select the checkpoint by asking the downloaded index for its last hash.
+Replaying both old inputs together would conceal newer revocations. Protect
+the separate checkpoint after every successful append. If its publication
+fails, freeze use pending reconciliation. An audit reports each last decision
+and its expiry. It does not approve any bytes.
+
+Use separate test key custodians and a trusted clock. With Bash, Python 3.11
+and the local OpenSSH signing tool, initialize a new test index once. The
+parent directory must already exist. The empty head is 64 zeroes.
+
+```bash
+umask 077
+review=(python3.11 -I -B -S scripts/ci/review_deployment_evidence.py
+  --index "$INDEX" --policy "$POLICY" --policy-sha256 "$POLICY_PIN")
+target=(--target-sha "$COMMIT" --source-ci-run-id "$CI_RUN"
+  --source-ci-run-attempt "$ATTEMPT")
+archive=(--directory "$PRIVATE_SET" --proof-sha256 "$PROOF_PIN"
+  --inventory-sha256 "$INVENTORY_PIN")
+HEAD_PIN=$(printf '%064d' 0)
+"${review[@]}" --head "$HEAD_PIN" init
+```
+
+For a single submission use a fresh private directory for `MESSAGE` and its
+signature. Read the proposed decision, including the repository, SHA, run,
+attempt, predecessor, tree, receipt, image digests, package and both pins.
+Only after independent inspection, sign those exact bytes under the dedicated
+namespace. Never use deployment keys, an SSH agent or production credentials
+for this demonstration.
+
+```bash
+decision=(--action submit --signer intake-a "${target[@]}" "${archive[@]}")
+"${review[@]}" --head "$HEAD_PIN" draft "${decision[@]}" > "$MESSAGE"
+# Pause for review of the exact message before signing.
+env -u SSH_AUTH_SOCK /usr/bin/ssh-keygen -Y sign -n physarchive-offline-review-v1 -f "$TEST_KEY" "$MESSAGE"
+"${review[@]}" --head "$HEAD_PIN" append "${decision[@]}" \
+  --message "$MESSAGE" --signature "$MESSAGE.sig"
+```
+
+Record the returned `head` independently. Use that verified value as
+`HEAD_PIN` for the next decision. A separate reviewer repeats the decision
+steps with `--action approve --signer review-b`, fresh paths, a different
+test key and independently checked pins. After recording the new checkpoint,
+use it with both commands below. The check resolves hashes solely from the
+signed history and verifies the local set again.
+
+```bash
+"${review[@]}" --head "$HEAD_PIN" audit
+"${review[@]}" --head "$HEAD_PIN" check "${target[@]}" --directory "$PRIVATE_SET"
+```
+
+- A draft must be appended within 15 minutes. Intake and approval each
+  expire after 24 hours. These are local demonstration windows.
+- An intake signer may `resubmit` only after pending intake expires,
+  preserving every byte binding. A reviewer can `renew` an approval
+  after full revalidation, including when the earlier approval expired.
+- Reviewers can `reject` pending intake or `revoke` a prior approval without
+  access to the original files. Omit the archive arguments for either action.
+  Both are terminal. Keep all records. Conflicting reuses of the SHA or
+  source attempt fail.
+- This local index has no online freshness check, operator identity proof,
+  key rotation, or independently durable checkpoint service. Different keys
+  alone cannot prove that two different people reviewed the release.
+  Replacing both the policy and its trusted pin voids the trust assumption.
+  No entry grants live authority. Reconstructions remain review-only.
+
+### Proposed separation of storage roles
+
+The four repository variables above describe the test tier. The local
+transport also checks a future, independently authorized configuration.
+It pairs `physarchive-evidence-<account>-ap-east-2` exclusively with
+`PhysArchiveProdEvidenceSourceWriter`, `PhysArchiveProdEvidenceWriter`
+and `PhysArchiveProdEvidenceVerifier`, respectively. Reject any mixed
+set. Do not convert the test bucket or copy its trust grants without review.
+
+Before switching, get explicit approval, verify IAM and OIDC with the new
+bucket and review the transport on protected main. Drain pending source
+and archive runs, exclude retries and new pushes during the change, and
+check for environment overrides. Change all four variables in one controlled
+window. Each job reads its own settings. Neither the per-job validation nor
+a variable switch can prevent a cross-job split or revoke a role. Verify a
+fresh publication and a restore with independent access before adoption.
+Review continued access to the test roles separately.
+
+Transport checks measure each version from its write time. Production
+checks use two UTC calendar years, conservatively using March 1 for a
+February 29 start, with one second of timestamp rounding tolerance. This
+alone cannot guarantee two years **from preparation** for an earlier source
+upload. Verify the deadlines against the receipt before treating a release
+as retained. Plan a separate protected copy after preparation or a reviewed
+longer minimum. Indefinite retention, independent review history and later
+operation receipts still need separate storage and permission design.
+
 ## Proposed production storage and trust
 
 Production adoption requires separate authorization, a dedicated private
