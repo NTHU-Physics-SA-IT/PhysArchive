@@ -263,6 +263,59 @@ main authority, environment approval, live host state and health, registry
 access, database state and real backups remain untested. No fallback from
 missing original CI evidence is enabled in the protected workflow.
 
+#### Signed rehearsal for the captured pair
+
+The offline [review CLI](../scripts/ci/review_deployment_evidence.py) also
+accepts an explicit `--historical-pair` before the subcommand. Use a separate
+index, independently pinned policy with scope `historical-rehearsal` and
+independent checkpoint. Keep the same intake, reviewer, expiry, renewal,
+rejection and revocation rules as in the [review procedure](deployment-evidence-retention.md).
+An original-archive policy or index cannot be used here. No missing file
+can trigger this mode automatically.
+
+Use a private directory outside the checkout with exactly three regular
+files, each with one link. Copy the original phase-one bundle to
+`recovery.zip` and the host capture to `snapshot.zip` without repacking them.
+The third file, `historical-ci.json`, is a later observation, not a recovered
+Actions artifact. It must be a canonical JSON object (sorted keys, compact
+separators, ASCII escapes and one final newline) with these exact fields.
+
+| Key | Required value |
+| --- | --- |
+| `schema_version` | Integer 1 |
+| `kind` | `historical-ci-observation` |
+| `releases` | Exactly the two captured full commit SHAs as keys. Each value contains only `ci` and `workflow`, the respective outputs of [records](../scripts/ci/deployment_run_evidence.py). |
+
+Collect each exact main push attempt and all job pages independently,
+verify the unique success for that commit and confirm the observation
+digest out of band. Source runs at capture were 35482683696/1 (active)
+and 35446646324/1 (previous). The previous activation used attempt 2.
+The verifier checks each workflow revision, source tree, required job
+and candidate against the retained commits. Both commits and their blobs
+must be available locally. Store the missing original artifacts and
+source packages as permanent gaps in the recovery record.
+
+For positive `draft` and `append` decisions supply `--directory "$PAIR"`
+and `--ci-sha256 "$CI_OBSERVATION_PIN"`. Original proof and inventory
+pins are forbidden. Omit the directory and all evidence pins for
+`reject` and `revoke`. After independent signed approval, supply only
+the directory and exact target to the check.
+
+```sh
+python3.11 -I -B -S scripts/ci/review_deployment_evidence.py \
+  --historical-pair --index "$HISTORY_INDEX" --policy "$HISTORY_POLICY" \
+  --policy-sha256 "$HISTORY_POLICY_PIN" --head "$HISTORY_HEAD" check \
+  --directory "$PAIR" --target-sha 30b37e2ca2efd11e662c122b9c0cc888f5590596 \
+  --source-ci-run-id 35446646324 --source-ci-run-attempt 1
+```
+
+The check revalidates both captures and the observed run data, then
+rechecks the signed history and expiry. A successful projection is
+limited to the previous release at capture. It cannot authorize an
+operation, supply an original proof, select a live release, or predict
+the predecessor after another activation. A production exception needs
+separate protected review, explicit authorization and fresh host checks.
+
 ## Proposed subsequent receipts
 
 Store an activation or rollback as a separate immutable UTF-8 JSON record

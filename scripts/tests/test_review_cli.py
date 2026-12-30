@@ -57,6 +57,17 @@ class ReviewCliTests(unittest.TestCase):
         for pins in (PINS[:2], PINS[2:], PINS):
             self.invalid(REVIEW, *BASE, "check", *TARGET, *ARCHIVE, *pins)
 
+    def test_historical_uses_separate_pin_and_no_override_on_readback(self):
+        historical = ("--historical-pair", *BASE)
+        draft = ("draft", *TARGET, "--signer", "demo", "--action", "approve", *ARCHIVE)
+        ci_pin = ("--ci-sha256", PIN)
+        for extra in ((), PINS, (*PINS, *ci_pin), (*ci_pin, *ci_pin)):
+            self.invalid(REVIEW, *historical, *draft, *extra)
+        self.invalid(REVIEW, *BASE, *draft, *ci_pin)
+        self.invalid(REVIEW, *historical, "check", *TARGET, *ARCHIVE, *ci_pin)
+        self.invalid(REVIEW, *historical, "draft", *TARGET, "--signer", "demo",
+                     "--action", "revoke", *ci_pin)
+
     def test_draft_and_append_only_accept_evidence_for_positive_decisions(self):
         for operation, extra in (("draft", ()), ("append", ("--message", "m", "--signature", "s"))):
             args = (*BASE, operation, *TARGET, *extra, "--signer", "bob", "--action")

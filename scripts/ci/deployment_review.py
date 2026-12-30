@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Mapping
+from typing import ClassVar, Mapping, Protocol
 
 from deployment_evidence import MANIFEST, RECEIPT, EvidenceError, Identity, digest, document, match, require
 from deployment_run_evidence import APPROVED_WORKFLOW_ID, EXPECTED_REPOSITORY_ID
@@ -58,10 +58,25 @@ def _json(raw: bytes, *, canonical: bool = True) -> dict:
         raise EvidenceError("Malformed review data.") from None
 
 
+class ReviewedEvidence(Protocol):
+    @property
+    def identity(self) -> Identity: ...
+
+
 @dataclass(frozen=True)
 class Policy:
     pin: str
     signers: Mapping[str, tuple[str, str]]
+    context: ClassVar[dict] = CONTEXT
+
+    @staticmethod
+    def describe(binding: ReviewedEvidence | None) -> dict:
+        require(isinstance(binding, Binding), "Missing original archive.")
+        return subject_for(binding)
+
+    @staticmethod
+    def validate(subject: dict) -> Identity:
+        return _validate_subject(subject)
 
     @classmethod
     def load(cls, path: Path, expected_pin: str) -> Policy:
@@ -69,7 +84,7 @@ class Policy:
         require(digest(raw) == expected_pin, "Unexpected review policy.")
         data = _json(raw, canonical=False)
         entries = data.get("signers")
-        match(data, {**CONTEXT, "signers": entries}, "review policy", exact=True)
+        match(data, {**cls.context, "signers": entries}, "review policy", exact=True)
         require(type(entries) is dict and 2 <= len(entries) <= 32, "Invalid signer count.")
         signers = {}
         for name, entry in entries.items():
@@ -152,9 +167,9 @@ class _History:
         require(type(issued) is int and 0 < issued <= at and issued >= self.last_time,
                 "Invalid review time.")
         subject = entry.get("subject")
-        identity = _validate_subject(subject)
+        identity = policy.validate(subject)
         match(entry, {
-            **CONTEXT, "namespace": NAMESPACE, "policy_sha256": policy.pin,
+            **policy.context, "namespace": NAMESPACE, "policy_sha256": policy.pin,
             "sequence": self.count + 1, "previous_sha256": self.head,
             "action": action, "signer": signer, "subject": subject, "issued_at": issued,
             "expires_at": issued + DAY if action in NEEDS_EVIDENCE else None,
@@ -210,18 +225,18 @@ class ReviewIndex:
         return state
 
     def draft(self, head: str, identity: Identity, action: str, signer: str,
-              *, binding: Binding | None = None) -> bytes:
+              *, binding: ReviewedEvidence | None = None) -> bytes:
         with self.store.locked(write=False):
             state = self._read(head)
             if action in NEEDS_EVIDENCE:
-                subject = subject_for(binding)
+                subject = self.policy.describe(binding)
                 require(_identity(subject) == identity, "Unexpected review identity.")
             else:
                 require(binding is None and identity in state.latest, "Unknown decision target.")
                 subject = state.latest[identity]["subject"]
             issued = now()
             entry = {
-                **CONTEXT, "namespace": NAMESPACE, "policy_sha256": self.policy.pin,
+                **self.policy.context, "namespace": NAMESPACE, "policy_sha256": self.policy.pin,
                 "sequence": state.count + 1, "previous_sha256": head, "subject": subject,
                 "action": action, "signer": signer, "issued_at": issued,
                 "expires_at": issued + DAY if action in NEEDS_EVIDENCE else None,
@@ -230,7 +245,7 @@ class ReviewIndex:
             return encode(entry)
 
     def append(self, head: str, message: bytes, signature: bytes,
-               *, binding: Binding | None = None) -> str:
+               *, binding: ReviewedEvidence | None = None) -> str:
         with self.store.locked(write=True):
             state = self._read(head)
             entry = _json(message)
@@ -238,7 +253,7 @@ class ReviewIndex:
             identity = state.check(self.policy, entry, at)
             deadline = entry["issued_at"] + SIGNING_WINDOW
             if entry["action"] in NEEDS_EVIDENCE:
-                match(entry["subject"], subject_for(binding), "reviewed bytes", exact=True)
+                match(entry["subject"], self.policy.describe(binding), "reviewed bytes", exact=True)
                 if entry["action"] == "approve":
                     deadline = min(deadline, state.latest[identity]["expires_at"])
             else:
@@ -253,7 +268,7 @@ class ReviewIndex:
     def audit(self, head: str) -> dict:
         state = self._read(head)
         at = now()
-        return {**NO_AUTHORITY, "scope": SCOPE, "head": head, "records": state.count,
+        return {**NO_AUTHORITY, "scope": self.policy.context["scope"], "head": head, "records": state.count,
                 "decisions": [entry["action"] for entry in state.latest.values()],
                 "latest": [
                     {"source_sha": key.sha, "run_id": key.run, "attempt": key.attempt,
@@ -274,6 +289,7 @@ class ReviewIndex:
 
     def resolve(self, head: str, directory: Path, identity: Identity) -> Binding:
         """Load digests only from the signed review, then verify the actual local bytes."""
+        require(type(self.policy) is Policy, "Expected an original archive review policy.")
         with self.store.locked(write=False):
             approved = self.approved(head, identity)
             result = load_original(directory, identity, proof_sha256=approved["proof_sha256"],
@@ -283,14 +299,14 @@ class ReviewIndex:
             return result
 
     @contextmanager
-    def lease(self, head: str, binding: Binding) -> Iterator[Callable[[], None]]:
+    def lease(self, head: str, binding: ReviewedEvidence) -> Iterator[Callable[[], None]]:
         """Hold the local history stable for a short, subprocess-free simulation."""
         with self.store.locked(write=False):
             state = self._read(head)
             entry = state.latest.get(binding.identity)
             require(entry is not None and entry["action"] in ("approve", "renew"),
                     "No current independent approval.")
-            match(subject_for(binding), entry["subject"], "reviewed release", exact=True)
+            match(self.policy.describe(binding), entry["subject"], "reviewed release", exact=True)
             last_check = state.last_time
 
             def recheck() -> None:

@@ -16,7 +16,7 @@ if __name__ == "__main__" and sys.flags.isolated:
 
 from classify_ci_mode import APPROVED_WORKFLOW_ID, APPROVED_WORKFLOW_PATH, REQUIRED_SOURCE_JOBS
 from deployment_evidence import (
-    AUTHORITY, CANDIDATE, LIST, MANIFEST, RECEIPT, EvidenceError, Identity,
+    AUTHORITY, CANDIDATE, LIST, MANIFEST, RECEIPT, EvidenceError, Identity, SourceTree,
     digest, document, match, read_bundle, require, source_tree, verify_candidate,
 )
 from deployment_reconstruction import verify_reconstruction
@@ -34,6 +34,26 @@ ORIGINAL = CANDIDATE | {
 }
 
 
+def verify_run_projection(ci: dict, workflow: dict, identity: Identity, git: SourceTree) -> None:
+    """Check the exact Main Full and workflow records, without conferring provenance."""
+    source = {
+        "schema_version": 1, "repository": REPOSITORY, "source_sha": identity.sha,
+        "tree_sha": git.tree_sha, "source_ci_run_id": identity.run,
+        "source_ci_run_attempt": identity.attempt,
+    }
+    match(ci, {
+        **source, "event": "push", "ref": "refs/heads/main", "mode": "full",
+        "status": "completed", "conclusion": "success",
+        "jobs": {name: "success" for name in JOBS},
+    }, "Main Full evidence", exact=True)
+    match(workflow, {
+        **source, "workflow_id": APPROVED_WORKFLOW_ID, "workflow_path": APPROVED_WORKFLOW_PATH,
+        "workflow_revision": git.objects[APPROVED_WORKFLOW_PATH],
+        "workflow_sha256": git.hashes[APPROVED_WORKFLOW_PATH],
+        "preparation_path": PREPARATION, "preparation_sha256": git.hashes[PREPARATION],
+    }, "workflow evidence", exact=True)
+
+
 def verify_original(
     bundle: Path, pin: str, archive: Path, identity: Identity, *, git_root: Path | None = None,
 ) -> dict:
@@ -41,7 +61,7 @@ def verify_original(
     require(set(files) == ORIGINAL, "Unexpected original evidence inventory.")
     sha = identity.sha
     git = source_tree(sha, git_root=git_root)
-    tree, objects, tracked = git.tree_sha, git.objects, git.hashes
+    tree, tracked = git.tree_sha, git.hashes
     candidate = verify_candidate(files, identity, tracked)
     candidate_digest = digest(files[RECEIPT])
     source = {
@@ -55,17 +75,8 @@ def verify_original(
         "release_manifest_sha256": digest(files[MANIFEST]),
         "source_archive_sha256": candidate["package_sha256"],
     }, "original provenance", exact=True)
-    match(document(files["ci-evidence.json"]), {
-        **source, "event": "push", "ref": "refs/heads/main", "mode": "full",
-        "status": "completed", "conclusion": "success",
-        "jobs": {name: "success" for name in JOBS},
-    }, "Main Full evidence", exact=True)
-    match(document(files["workflow-evidence.json"]), {
-        **source, "workflow_id": APPROVED_WORKFLOW_ID, "workflow_path": APPROVED_WORKFLOW_PATH,
-        "workflow_revision": objects[APPROVED_WORKFLOW_PATH],
-        "workflow_sha256": tracked[APPROVED_WORKFLOW_PATH],
-        "preparation_path": PREPARATION, "preparation_sha256": tracked[PREPARATION],
-    }, "workflow evidence", exact=True)
+    verify_run_projection(document(files["ci-evidence.json"]),
+                          document(files["workflow-evidence.json"]), identity, git)
     try:
         verify_source_archive(archive, candidate["package_sha256"], git, sha, files[LIST])
     except ValueError as exc:

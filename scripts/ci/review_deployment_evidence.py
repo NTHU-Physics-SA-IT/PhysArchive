@@ -14,11 +14,14 @@ if __name__ == "__main__" and sys.flags.isolated:
 import deployment_review as review
 from deployment_evidence import EvidenceError, Identity, document, match, require
 from evidence_store import EvidenceStore
+from historical_rollback import HistoricalPolicy, load_pair, project
 from rollback_evidence import load_original
 
 
 def parse() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--historical-pair", action="store_true",
+                        help="Use the separate historical rehearsal policy and index only.")
     parser.add_argument("--index", required=True, type=Path)
     parser.add_argument("--policy", required=True, type=Path)
     parser.add_argument("--policy-sha256", required=True)
@@ -38,6 +41,7 @@ def parse() -> argparse.Namespace:
         p.add_argument("--signer", required=True)
         p.add_argument("--proof-sha256")
         p.add_argument("--inventory-sha256")
+        p.add_argument("--ci-sha256")
         if name == "append":
             p.add_argument("--message", type=Path, required=True)
             p.add_argument("--signature", type=Path, required=True)
@@ -46,14 +50,18 @@ def parse() -> argparse.Namespace:
         parser.error("Duplicate option.")
     a = parser.parse_args()
     if a.operation in ("draft", "append"):
-        fields = (a.directory, a.proof_sha256, a.inventory_sha256)
-        if any((v is not None) != (a.action in review.NEEDS_EVIDENCE) for v in fields):
-            parser.error("Provide the directory and both pins only for intake, approval or renewal.")
+        supplied = {key for key in ("directory", "proof_sha256", "inventory_sha256", "ci_sha256")
+                    if getattr(a, key) is not None}
+        required = {"directory", "ci_sha256"} if a.historical_pair else {
+            "directory", "proof_sha256", "inventory_sha256"}
+        if supplied != (required if a.action in review.NEEDS_EVIDENCE else set()):
+            parser.error("Provide only the evidence and pins for the chosen review and action.")
     return a
 
 
 def execute(a: argparse.Namespace) -> bytes:
-    policy = review.Policy.load(a.policy, a.policy_sha256)
+    policy_type = HistoricalPolicy if a.historical_pair else review.Policy
+    policy = policy_type.load(a.policy, a.policy_sha256)
     if a.operation == "init":
         require(a.head == review.EMPTY, "Initialization requires the empty checkpoint.")
         store = EvidenceStore.create(a.index)
@@ -63,15 +71,22 @@ def execute(a: argparse.Namespace) -> bytes:
     if a.operation in ("init", "audit"):
         return review.encode(index.audit(a.head))
     target = Identity(a.target_sha, a.source_ci_run_id, a.source_ci_run_attempt)
-    context = {**review.NO_AUTHORITY, "scope": review.SCOPE}
+    context = {**review.NO_AUTHORITY, "scope": policy.context["scope"]}
     if a.operation == "check":
+        if a.historical_pair:
+            projection = project(index, a.head, a.directory, target)
+            return review.encode({**context, "head": a.head, "review_matched": True,
+                                  "projection": projection})
         verified = index.resolve(a.head, a.directory, target)
         return review.encode({**context, "head": a.head, "review_matched": True,
                               "subject": review.subject_for(verified)})
     binding = None
     if a.action in review.NEEDS_EVIDENCE:
-        binding = load_original(a.directory, target, proof_sha256=a.proof_sha256,
-                                inventory_sha256=a.inventory_sha256)
+        if a.historical_pair:
+            binding = load_pair(a.directory, target, a.ci_sha256)
+        else:
+            binding = load_original(a.directory, target, proof_sha256=a.proof_sha256,
+                                    inventory_sha256=a.inventory_sha256)
     if a.operation == "draft":
         return index.draft(a.head, target, a.action, a.signer, binding=binding)
     raw = review.read_input(a.message)

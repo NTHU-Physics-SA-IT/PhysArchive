@@ -13,6 +13,7 @@ sys.path[:0] = [str(HERE), str(HERE.parent / "ci")]
 try:
     import deployment_evidence as ev
     import deployment_review as rev
+    import historical_rollback as historical
     import test_deployment_evidence as fixture
     from evidence_store import EvidenceStore
     from rollback_evidence import Binding
@@ -394,3 +395,87 @@ class DeploymentReviewTests(unittest.TestCase):
         }})
         with self.assertRaises(ev.EvidenceError):
             rev.ReviewIndex(self.store, replacement).approved(head, self.identity)
+
+    def historical_setup(self):
+        policy = rev.encode(self.data | historical.HistoricalPolicy.context)
+        self.path.write_bytes(policy)
+        self.review = rev.ReviewIndex(self.store, historical.HistoricalPolicy.load(self.path, ev.digest(policy)))
+        self.identity = historical.TARGET
+        subject = {**historical.FIXED, "database_revision": "a" * 12,
+                   **{k: ev.digest(k.encode()) for k in historical.PINS}}
+        self.binding = historical.HistoricalPair(self.identity, rev.encode(subject))
+        return subject
+
+    def test_historical_subjects_and_policies_cannot_cross_into_originals(self):
+        original = self.binding
+        subject = self.historical_setup()
+        with self.assertRaises(ev.EvidenceError):
+            rev.Policy.load(self.path, self.review.policy.pin)
+        with self.assertRaises(ev.EvidenceError):
+            rev.Policy.describe(self.binding)
+        with self.assertRaises(ev.EvidenceError):
+            self.review.policy.describe(original)
+        with self.assertRaises(ev.EvidenceError):
+            self.review.resolve(rev.EMPTY, self.root, self.identity)
+        for change in ({"kind": "original-v1"}, {"original_archive_verified": True},
+                       {"source_sha": historical.CURRENT}, {"attempt": True}, {"attempt": 2},
+                       {"current_attempt": 2}, {"host_snapshot_sha256": "a" * 64},
+                       {"database_revision": None}, {"ci_sha256": "0"}, {"production_approved": True}):
+            with self.subTest(fields=list(change)), self.assertRaises(ev.EvidenceError):
+                self.review.policy.validate(subject | change)
+        head = self.record(self.record(rev.EMPTY, "submit"), "approve")
+        with self.assertRaises(ev.EvidenceError):
+            rev.ReviewIndex(self.store, self.policy).approved(head, self.identity)
+
+    def test_historical_projection_requires_exact_current_review(self):
+        subject = self.historical_setup()
+        pending = self.record(rev.EMPTY, "submit")
+        with self.assertRaises(ev.EvidenceError):
+            historical.project(self.review, pending, self.root, self.identity)
+        head = self.record(pending, "approve")
+        with patch.object(historical, "load_pair", return_value=self.binding) as loader:
+            result = historical.project(self.review, head, self.root, self.identity)
+            loader.assert_called_once_with(self.root, self.identity, subject["ci_sha256"])
+            self.assertEqual(result["projected_active_sha"], historical.PREVIOUS)
+            self.assertEqual(result["projected_previous_sha"], historical.CURRENT)
+            self.assertFalse(result["rollback_authorized"] or result["rollback_performed"])
+            with self.assertRaises(ev.EvidenceError):
+                historical.project(self.review, head, self.root, historical.ACTIVE)
+            for key in historical.PINS:
+                loader.return_value = replace(self.binding, record=rev.encode(subject | {key: "a" * 64}))
+                with self.subTest(key=key), self.assertRaises(ev.EvidenceError):
+                    historical.project(self.review, head, self.root, self.identity)
+            loader.return_value = self.binding
+            self.clock.return_value = START + rev.DAY
+            with self.assertRaises(ev.EvidenceError):
+                historical.project(self.review, head, self.root, self.identity)
+            revoked = self.record(head, "revoke")
+            for checkpoint in (head, revoked):
+                with self.assertRaises(ev.EvidenceError):
+                    historical.project(self.review, checkpoint, self.root, self.identity)
+
+    def test_historical_ci_checks_both_main_runs_even_with_new_pin(self):
+        releases = {}
+        for source in (historical.ACTIVE, historical.TARGET):
+            members = fixture.original(source.sha, fixture.TREE, b"test")
+            releases[source.sha] = {
+                key: ev.document(members[key + "-evidence.json"]) | {"source_ci_run_id": source.run}
+                for key in ("ci", "workflow")
+            }
+        raw = rev.encode({"schema_version": 1, "kind": "historical-ci-observation", "releases": releases})
+        with patch.object(historical, "source_tree", return_value=fixture.TREE):
+            historical._check_observations(raw, ev.digest(raw))
+            with self.assertRaises(ev.EvidenceError):
+                historical._check_observations(raw, "0" * 64)
+            for sha in releases:
+                for key, change in (("ci", {"ref": "refs/heads/feature"}), ("ci", {"source_ci_run_attempt": 2}),
+                                    ("ci", {"jobs": {"CI Gate": "success"}}), ("workflow", {"workflow_id": 1}),
+                                    ("workflow", {"preparation_sha256": "c" * 64})):
+                    altered = ev.document(raw)
+                    altered["releases"][sha][key].update(change)
+                    changed = rev.encode(altered)
+                    with self.subTest(sha=sha, change=change), self.assertRaises(ev.EvidenceError):
+                        historical._check_observations(changed, ev.digest(changed))
+            for invalid in (raw + b" ", rev.encode({"releases": {}}), b'{"releases":{},"releases":{}}'):
+                with self.assertRaises(ev.EvidenceError):
+                    historical._check_observations(invalid, ev.digest(invalid))
