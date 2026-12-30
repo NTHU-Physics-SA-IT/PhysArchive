@@ -16,6 +16,9 @@ jobs:
   migration-safety:
     if: ${{ inputs.run_checks }}
     runs-on: ubuntu-latest
+    permissions: &minio-read
+      contents: read
+      packages: read
     services:
       postgres:
         image: postgres:15.14-alpine3.22
@@ -50,8 +53,35 @@ jobs:
       DEFAULT_ADMIN_NAME: admin
       DEFAULT_ADMIN_EMAIL: admin@example.invalid
     steps:
-      - name: Checkout repository
+      # Both Compose and the SEC-04 test use the original release tag locally.
+      # Pull the verified linux/amd64 manifest before running repository code.
+      - &prepare-minio
+        name: Load pinned MinIO image from GHCR
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          image=ghcr.io/nthu-physics-sa-it/pastexam@sha256:a1a8bd4ac40ad7881a245bab97323e18f971e4d4cba2c2007ec1bedd21cbaba2
+          local_tag=quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z
+          DOCKER_CONFIG="$(mktemp -d "$RUNNER_TEMP/minio-auth.XXXXXXXX")"
+          export DOCKER_CONFIG
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          unset GHCR_TOKEN
+          docker pull --platform linux/amd64 "$image"
+          platform="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")"
+          if [[ "$platform" != linux/amd64 ]]; then
+            echo "Unexpected MinIO image platform: $platform" >&2
+            exit 1
+          fi
+          docker tag "$image" "$local_tag"
+
+      - &checkout-after-minio
+        name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install uv
         uses: astral-sh/setup-uv@v7
@@ -117,6 +147,7 @@ jobs:
           uv run python -m pytest -q \
             ../scripts/tests/test_backend_runtime_health.py \
             ../scripts/tests/test_candidate_preparation_governance.py \
+            ../scripts/tests/test_ci_minio_image.py \
             ../scripts/tests/test_dev_compose_schema_controls.py \
             ../scripts/tests/test_nginx_oauth_access_logging.py \
             ../scripts/tests/test_minio_least_privilege_contract.py \
@@ -143,14 +174,15 @@ jobs:
     name: backend-shard-${{ matrix.shard }}
     if: ${{ inputs.run_checks }}
     runs-on: ubuntu-latest
+    permissions: *minio-read
     strategy:
       fail-fast: false
       matrix:
         shard: [a, b]
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+      - *prepare-minio
+      - *checkout-after-minio
 
       - name: Validate backend shard manifest
         run: python3 scripts/ci/backend_test_shards.py validate
@@ -365,6 +397,7 @@ jobs:
     name: frontend-e2e-${{ matrix.family }}
     if: ${{ inputs.run_checks }}
     runs-on: ubuntu-latest
+    permissions: *minio-read
     needs: [frontend-unit]
     strategy:
       fail-fast: false
@@ -372,8 +405,8 @@ jobs:
         family: [chromium, firefox, webkit]
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+      - *prepare-minio
+      - *checkout-after-minio
 
       - name: Setup pnpm
         uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320
