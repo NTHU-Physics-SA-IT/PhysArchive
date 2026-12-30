@@ -1,0 +1,15 @@
+name: Ubuntu runner probe
+
+on:
+  push:
+    tags:
+      - "diagnostics/runner-ubuntu-20261231-0300"
+
+permissions: {}
+
+jobs:
+  hello:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "Hello"
