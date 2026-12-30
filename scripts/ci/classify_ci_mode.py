@@ -377,7 +377,15 @@ class GitHubActionsAPI:
                 f"GitHub API evidence unavailable: {type(error).__name__}"
             ) from error
 
-    def _get_bytes(self, url: str) -> bytes:
+    def _get_bytes(self, url: str, *, max_bytes: int | None = None) -> bytes:
+        def read_archive(response: Any) -> bytes:
+            if max_bytes is None:
+                return response.read()
+            data = response.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise ClassificationFailure("GitHub artifact exceeds its size limit")
+            return data
+
         class NoRedirect(HTTPRedirectHandler):
             def redirect_request(
                 self,
@@ -403,7 +411,7 @@ class GitHubActionsAPI:
             with build_opener(NoRedirect).open(
                 request, timeout=self.timeout
             ) as response:
-                return response.read()
+                return read_archive(response)
         except HTTPError as redirect:
             if redirect.code != 302:
                 raise ClassificationFailure(
@@ -422,7 +430,7 @@ class GitHubActionsAPI:
             )
             try:
                 with urlopen(unsigned_request, timeout=self.timeout) as response:
-                    return response.read()
+                    return read_archive(response)
             except (HTTPError, URLError, TimeoutError) as error:
                 raise ClassificationFailure(
                     f"GitHub artifact download unavailable: {type(error).__name__}"
@@ -540,7 +548,7 @@ class GitHubActionsAPI:
             parameters={"per_page": "100"},
         )
 
-    def artifact_archive(self, artifact_id: int) -> bytes:
+    def artifact_archive(self, artifact_id: int, *, max_bytes: int | None = None) -> bytes:
         if (
             isinstance(artifact_id, bool)
             or not isinstance(artifact_id, int)
@@ -549,7 +557,8 @@ class GitHubActionsAPI:
             raise ClassificationFailure("artifact identity is malformed")
         repository = quote(self.repository, safe="/")
         return self._get_bytes(
-            self._url(f"/repos/{repository}/actions/artifacts/{artifact_id}/zip")
+            self._url(f"/repos/{repository}/actions/artifacts/{artifact_id}/zip"),
+            max_bytes=max_bytes,
         )
 
     def ruleset(self, ruleset_id: int) -> dict[str, Any]:
