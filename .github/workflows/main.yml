@@ -452,6 +452,9 @@ jobs:
       github.event_name == 'push' &&
       github.ref == 'refs/heads/main' &&
       vars.AUTO_PREPARE_PRODUCTION_CANDIDATE == 'true'
+    permissions:
+      contents: read
+      id-token: write
     uses: ./.github/workflows/deploy.yml
     with:
       release_sha: ${{ github.sha }}

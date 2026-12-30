@@ -55,6 +55,8 @@ it is not current operating authority merely because this index retains it.
 | [`domain/permanent-deletion.md`](domain/permanent-deletion.md) | Durable permanent-deletion workflow and exact storage identity | Active | Durable Trash deletion and the dedicated Stage 5F-E reconciler are implemented; production worker activation is deferred. |
 | [`migration-safety.md`](migration-safety.md) | Migration policy and safe operations | Active | Canonical migration safety policy. |
 | [`production-deployment.md`](production-deployment.md) | Production candidate, activation, backup, and deployment safety | Active | Canonical production deployment guidance. |
+| [`deployment-evidence-format.md`](deployment-evidence-format.md) | Candidate proof v1 and historical reconstruction | Active | Automatic capture and offline verification. No deployment or rollback authority. |
+| [`deployment-evidence-retention.md`](deployment-evidence-retention.md) | S3 test archive, offline vault and recovery | Active | Seven-day Governance test only. Independent production custody and approval index remain planned. |
 | [`umami-screenshot-automation.md`](umami-screenshot-automation.md) | Umami screenshot automation runbook | Active | Canonical screenshot schedule and asset publication flow. |
 | [`governance/codex-skill-security-review.md`](governance/codex-skill-security-review.md) | Codex Skill provenance and security review background | Historical | Not a day-to-day Agent execution policy. |
 | [`screenshots/`](screenshots/) | Tracked screenshots used by the public README | Active assets | Keep these paths stable. |

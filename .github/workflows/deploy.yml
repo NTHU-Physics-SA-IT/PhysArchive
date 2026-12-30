@@ -33,8 +33,8 @@ on:
       candidate_user:
         required: true
 
-permissions:
-  contents: read
+# Inherit explicit, job-scoped permissions from the callers. Only automatic
+# Main Full grants id-token: write. The manual path remains contents: read.
 
 concurrency:
   group: production-candidate
@@ -45,10 +45,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: production-candidate
+    env:
+      PHYSARCHIVE_EVIDENCE_BUCKET: ${{ vars.PHYSARCHIVE_EVIDENCE_BUCKET }}
+      PHYSARCHIVE_EVIDENCE_SOURCE_ROLE_ARN: ${{ vars.PHYSARCHIVE_EVIDENCE_SOURCE_ROLE_ARN }}
+      PHYSARCHIVE_EVIDENCE_ROLE_ARN: ${{ vars.PHYSARCHIVE_EVIDENCE_ROLE_ARN }}
+      PHYSARCHIVE_EVIDENCE_VERIFIER_ROLE_ARN: ${{ vars.PHYSARCHIVE_EVIDENCE_VERIFIER_ROLE_ARN }}
     steps:
       - name: Checkout exact release commit
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           fetch-depth: 0
           ref: ${{ inputs.release_sha }}
 
@@ -75,18 +81,65 @@ jobs:
         shell: bash
         run: ./scripts/validate-compose-safety.sh
 
+      # Never stage the package in Actions artifacts, even on private forks.
+      - name: Require private staging for automatic preparation
+        id: store
+        if: ${{ github.event_name == 'push' }}
+        shell: bash
+        env:
+          RELEASE_SHA: ${{ inputs.release_sha }}
+          SOURCE_CI_RUN_ID: ${{ inputs.source_ci_run_id }}
+          SOURCE_CI_RUN_ATTEMPT: ${{ inputs.source_ci_run_attempt }}
+        run: |
+          set -euo pipefail
+          python3 -I -B scripts/ci/deployment_s3.py check
+          test "$GITHUB_SHA" = "$RELEASE_SHA"
+          test "$GITHUB_RUN_ID" = "$SOURCE_CI_RUN_ID"
+          test "$GITHUB_RUN_ATTEMPT" = "$SOURCE_CI_RUN_ATTEMPT"
+
       - name: Package candidate checkout
         id: package
         shell: bash
         env:
           RELEASE_SHA: ${{ inputs.release_sha }}
-          RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
-          output_archive="$RUNNER_TEMP/pastexam-$RELEASE_SHA-$RUN_ID.tar.gz"
+          output_archive="$RUNNER_TEMP/candidate-source/candidate.tar.gz"
           OUTPUT_ARCHIVE="$output_archive" ./scripts/package-production-candidate.sh
           echo "source_archive_sha256=$(sha256sum "$output_archive" | cut -d ' ' -f 1)" >>"$GITHUB_OUTPUT"
           echo "release_files_sha256=$(tar -xOzf "$output_archive" .release-files.sha256 | sha256sum | cut -d ' ' -f 1)" >>"$GITHUB_OUTPUT"
+
+      - name: Check v1 archive limits and Git contents before SSH
+        if: ${{ github.event_name == 'push' }}
+        env:
+          PACKAGE_SHA256: ${{ steps.package.outputs.source_archive_sha256 }}
+        run: >-
+          python3 -I -B scripts/ci/deployment_source_archive.py
+          "$RUNNER_TEMP/candidate-source/candidate.tar.gz" "$PACKAGE_SHA256" "$GITHUB_SHA"
+
+      - name: Assume the evidence writer role with OIDC
+        id: writer
+        if: ${{ github.event_name == 'push' }}
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6
+        with:
+          role-to-assume: ${{ vars.PHYSARCHIVE_EVIDENCE_SOURCE_ROLE_ARN }}
+          allowed-account-ids: ${{ steps.store.outputs.owner }}
+          aws-region: ap-east-2
+          role-session-name: evidence-writer-${{ github.run_id }}-${{ github.run_attempt }}
+          role-duration-seconds: 900
+          output-env-credentials: false
+          output-credentials: true
+          mask-aws-account-id: true
+          retry-max-attempts: 3
+
+      - name: Retain original candidate archive
+        if: ${{ github.event_name == 'push' }}
+        env:
+          PACKAGE_SHA256: ${{ steps.package.outputs.source_archive_sha256 }}
+          WRITER_ACCESS_KEY_ID: ${{ steps.writer.outputs.aws-access-key-id }}
+          WRITER_SECRET_ACCESS_KEY: ${{ steps.writer.outputs.aws-secret-access-key }}
+          WRITER_SESSION_TOKEN: ${{ steps.writer.outputs.aws-session-token }}
+        run: python3 -I -B scripts/ci/deployment_s3.py stage-source
 
       - name: Configure candidate-only SSH authority
         id: ssh_setup
@@ -127,11 +180,12 @@ jobs:
           SOURCE_ARCHIVE_SHA256: ${{ steps.package.outputs.source_archive_sha256 }}
         run: |
           set -euo pipefail
+          printf '%s  %s\n' "$SOURCE_ARCHIVE_SHA256" "$RUNNER_TEMP/candidate-source/candidate.tar.gz" | sha256sum --check -
           ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes \
             -o StrictHostKeyChecking=yes "$CANDIDATE_USER@$CANDIDATE_HOST" \
             /usr/local/sbin/pastexam-prepare-candidate upload \
             "$RELEASE_SHA" "$RUN_ID" "$SOURCE_ARCHIVE_SHA256" \
-            <"$RUNNER_TEMP/pastexam-$RELEASE_SHA-$RUN_ID.tar.gz"
+            <"$RUNNER_TEMP/candidate-source/candidate.tar.gz"
 
       - name: Prepare and verify immutable candidate
         shell: bash
@@ -167,7 +221,7 @@ jobs:
             --release-files-sha256 "$RELEASE_FILES_SHA256"
 
       - name: Upload durable candidate receipt
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: production-candidate-receipt-${{ inputs.release_sha }}
           path: ${{ runner.temp }}/candidate-receipt.json

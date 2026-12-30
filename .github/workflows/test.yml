@@ -146,6 +146,15 @@ jobs:
             --output json
           uv run python -m pytest -q \
             ../scripts/tests/test_backend_runtime_health.py \
+            ../scripts/tests/test_archive_deployment_evidence.py \
+            ../scripts/tests/test_build_deployment_evidence.py \
+            ../scripts/tests/test_candidate_evidence_workflows.py \
+            ../scripts/tests/test_deployment_evidence.py \
+            ../scripts/tests/test_deployment_git_snapshot.py \
+            ../scripts/tests/test_deployment_s3.py \
+            ../scripts/tests/test_deployment_run_evidence.py \
+            ../scripts/tests/test_deployment_vault.py \
+            ../scripts/tests/test_evidence_store.py \
             ../scripts/tests/test_candidate_preparation_governance.py \
             ../scripts/tests/test_ci_minio_image.py \
             ../scripts/tests/test_dev_compose_schema_controls.py \

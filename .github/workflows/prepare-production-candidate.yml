@@ -82,6 +82,8 @@ jobs:
 
   prepare:
     needs: authority
+    permissions:
+      contents: read
     uses: ./.github/workflows/deploy.yml
     with:
       release_sha: ${{ needs.authority.outputs.release_sha }}

@@ -27,8 +27,14 @@ in place; the installer independently rechecks ownership,
 regular-file/symlink status, and group/world write safety before installing
 anything.
 
-Automatic candidate preparation is governed only by
-`AUTO_PREPARE_PRODUCTION_CANDIDATE`; activation authority remains separate.
+The `AUTO_PREPARE_PRODUCTION_CANDIDATE` variable selects automatic preparation.
+For automatic preparation the runner validates the original source package
+and stages it in private S3 before contacting the host. Successful Main Full
+and successful [archive publication](runbooks/production-candidate-preparation.md#automatic-evidence-capture)
+are separate results. The [test archive](deployment-evidence-retention.md#s3-test-archive)
+uses seven-day Governance retention. The [v1 candidate proof](deployment-evidence-format.md)
+confers no activation or rollback authority. The protected manual procedures
+and their live evidence requirements remain unchanged.
 Candidate preparation never runs `docker compose pull`, `docker compose up`,
 or a traffic switch. See the
 [candidate preparation runbook](runbooks/production-candidate-preparation.md)

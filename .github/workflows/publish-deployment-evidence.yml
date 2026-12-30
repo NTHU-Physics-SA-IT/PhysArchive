@@ -1,0 +1,84 @@
+name: Publish verified deployment evidence
+
+on:
+  workflow_call:
+
+permissions:
+  actions: read
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    if: >-
+      ${{ github.event_name == 'workflow_run' &&
+          github.event.workflow_run.event == 'push' &&
+          github.event.workflow_run.head_branch == 'main' &&
+          github.event.workflow_run.workflow_id == 299724871 &&
+          github.ref == 'refs/heads/main' &&
+          github.event.workflow_run.conclusion == 'success' &&
+          github.event.workflow_run.head_repository.id == github.event.repository.id &&
+          github.event.repository.id == 1271339534 &&
+          github.event.repository.default_branch == 'main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      PHYSARCHIVE_EVIDENCE_BUCKET: ${{ vars.PHYSARCHIVE_EVIDENCE_BUCKET }}
+      PHYSARCHIVE_EVIDENCE_SOURCE_ROLE_ARN: ${{ vars.PHYSARCHIVE_EVIDENCE_SOURCE_ROLE_ARN }}
+      PHYSARCHIVE_EVIDENCE_ROLE_ARN: ${{ vars.PHYSARCHIVE_EVIDENCE_ROLE_ARN }}
+      PHYSARCHIVE_EVIDENCE_VERIFIER_ROLE_ARN: ${{ vars.PHYSARCHIVE_EVIDENCE_VERIFIER_ROLE_ARN }}
+    steps:
+      # Only the protected default branch code runs here. Source runs and
+      # their artifacts are data, even if main has moved since completion.
+      - name: Check out the protected default branch snapshot
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate private destination before requesting tokens
+        id: store
+        run: python3 -I -B scripts/ci/deployment_s3.py check
+
+      - name: Assume the evidence reader role with OIDC
+        id: reader
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6
+        with:
+          role-to-assume: ${{ vars.PHYSARCHIVE_EVIDENCE_VERIFIER_ROLE_ARN }}
+          allowed-account-ids: ${{ steps.store.outputs.owner }}
+          aws-region: ap-east-2
+          role-session-name: evidence-reader-${{ github.run_id }}-${{ github.run_attempt }}
+          role-duration-seconds: 900
+          output-env-credentials: false
+          output-credentials: true
+          mask-aws-account-id: true
+          retry-max-attempts: 3
+
+      - name: Assume the evidence writer role with OIDC
+        id: writer
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6
+        with:
+          role-to-assume: ${{ vars.PHYSARCHIVE_EVIDENCE_ROLE_ARN }}
+          allowed-account-ids: ${{ steps.store.outputs.owner }}
+          aws-region: ap-east-2
+          role-session-name: evidence-writer-${{ github.run_id }}-${{ github.run_attempt }}
+          role-duration-seconds: 900
+          output-env-credentials: false
+          output-credentials: true
+          mask-aws-account-id: true
+          retry-max-attempts: 3
+
+      - name: Bind completed Main Full, publish proof and verify locked readback
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ github.event.workflow_run.id }}
+          SOURCE_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+          READER_ACCESS_KEY_ID: ${{ steps.reader.outputs.aws-access-key-id }}
+          READER_SECRET_ACCESS_KEY: ${{ steps.reader.outputs.aws-secret-access-key }}
+          READER_SESSION_TOKEN: ${{ steps.reader.outputs.aws-session-token }}
+          WRITER_ACCESS_KEY_ID: ${{ steps.writer.outputs.aws-access-key-id }}
+          WRITER_SECRET_ACCESS_KEY: ${{ steps.writer.outputs.aws-secret-access-key }}
+          WRITER_SESSION_TOKEN: ${{ steps.writer.outputs.aws-session-token }}
+        run: python3 -I -B scripts/ci/archive_deployment_evidence.py
