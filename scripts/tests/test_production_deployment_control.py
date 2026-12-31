@@ -1004,7 +1004,7 @@ def test_already_active_request_finishes_without_worker_dispatch(
     assert result["worker_dispatched"] is False
 
 
-def test_runner_disconnect_leaves_durable_dispatched_request(control, config) -> None:
+def test_runner_disconnect_leaves_durable_request_for_worker_ack(control, config) -> None:
     store = control.DeploymentStore(config)
     active = _active(control, config)
     store.seed_active(active)
@@ -1018,9 +1018,10 @@ def test_runner_disconnect_leaves_durable_dispatched_request(control, config) ->
     recovered = control.DeploymentStore(config).load_request(request.request_id)
 
     assert calls == [request.request_id]
-    assert result["worker_dispatched"] is True
+    assert recovered == result
     assert recovered["request_id"] == request.request_id
-    assert recovered["state"] in {"PREPARED", "ACTIVATING"}
+    assert recovered["state"] == "PREPARED"
+    assert recovered["worker_dispatched"] is False
 
 
 def test_resume_dispatches_only_safe_inactive_finalization_recovery(
@@ -1032,11 +1033,11 @@ def test_resume_dispatches_only_safe_inactive_finalization_recovery(
     request = _request(control)
     store.prepare_request(request, previous_active_sha=old.active_sha)
     store.transition(request.request_id, "ACTIVATING", phase="engine")
-    calls: list[tuple[str, bool]] = []
+    calls = []
     controller = control.DeploymentController(
         config,
-        dispatch_worker=lambda request_id, *, rollback=False: calls.append(
-            (request_id, rollback)
+        dispatch_worker=lambda request_id, *, rollback, finalize_only: calls.append(
+            (request_id, rollback, finalize_only)
         ),
     )
     controller._worker_is_active = lambda _: False
@@ -1045,12 +1046,24 @@ def test_resume_dispatches_only_safe_inactive_finalization_recovery(
     assert unchanged["phase"] == "engine"
     assert calls == []
 
+    store.mark_worker_dispatched(request.request_id)
+    assert controller.resume(request.request_id)["phase"] == "engine"
     committed = _active(control, config, request.target_sha)
     control.atomic_write_json(config.active_ledger, control.asdict(committed))
+    assert controller.resume(request.request_id)["phase"] == "engine"
+    assert calls == []  # A matching SHA alone cannot identify a committed request.
+    receipt = config.receipts_dir / f"{request.request_id}.json"
+    receipt.write_bytes(b"{}")
+    committed = replace(
+        committed, activation_request_id=request.request_id,
+        previous_active_sha=old.active_sha, receipt_reference=str(receipt),
+        receipt_sha256=control.sha256_file(receipt),
+        activation_workflow={"run_id": 100, "run_attempt": 1},
+    )
+    control.atomic_write_json(config.active_ledger, control.asdict(committed))
     recovered = controller.resume(request.request_id)
-
     assert recovered["worker_dispatched"] is True
-    assert calls == [(request.request_id, False)]
+    assert calls == [(request.request_id, False, True)]
 
 
 def test_candidate_verifier_binds_receipt_source_ci_and_all_image_digests(
@@ -1644,7 +1657,8 @@ def test_separate_rollback_worker_is_exact_previous_sha_and_revision_safe(
     controller._invoke_engine = invoke
     result = controller.rollback_worker(request.request_id)
 
-    assert prepared["worker_dispatched"] is True
+    assert prepared["worker_dispatched"] is False
+    assert result["worker_dispatched"] is True
     assert dispatched == [request.request_id]
     assert result["state"] == "ROLLED_BACK"
     rolled_back = store.load_active()
@@ -1685,8 +1699,9 @@ def test_rollback_revision_mismatch_fails_without_ledger_change(
 
 
 def test_receipt_failure_preserves_recoverable_state_and_does_not_rerun_engine(
-    control, config
+    control, config, monkeypatch
 ) -> None:
+    monkeypatch.setattr(control, "_live_database_revision", lambda **kw: "c3f8a1d6e9b2")
     config = replace(config, backup_root=config.state_root.parent / "backups")
     store = control.DeploymentStore(config)
     active = _active(control, config)
@@ -1699,7 +1714,10 @@ def test_receipt_failure_preserves_recoverable_state_and_does_not_rerun_engine(
 
     def invoke(payload, candidate):
         engine_calls.append(payload["request_id"])
-        _fake_engine_success(control, controller, payload, candidate)
+        _fake_engine_success(
+            control, controller, payload, candidate,
+            started_at=payload["created_at"], completed_at=control.utc_now(),
+        )
 
     controller._invoke_engine = invoke
     original_write_receipt = controller._write_receipt
@@ -2137,7 +2155,11 @@ def _historical_io_failure(control, config, monkeypatch, location, *, persistent
     c._invoke_engine = lambda *a: pytest.fail("retry must never cut over again")
     c._worker_is_active = lambda _: False
     calls = []
-    c.dispatch_worker = lambda key, *, rollback: calls.append((key, rollback))
+    def dispatch(key, *, rollback, finalize_only):
+        assert finalize_only is True
+        calls.append((key, rollback))
+
+    c.dispatch_worker = dispatch
     return c, req, old, calls
 
 
@@ -2289,15 +2311,32 @@ def test_historical_resume_requires_collected_unit(
 
 
 @pytest.mark.parametrize("rid", ["activation-100", "rollback-100"])
-def test_ordinary_worker_probe_is_unchanged(control, config, monkeypatch, rid):
-    def inactive(command, **kwargs):
+@pytest.mark.parametrize("load,active,code,stderr,allowed", [
+    ("not-found", "inactive", 0, "", True),
+    ("not-found", "inactive", 0, "warning", False),
+    ("not-found", "inactive", 4, "", False),
+    ("loaded", "activating", 0, "", False),
+    ("loaded", "inactive", 0, "", False),
+    ("loaded", "active", 0, "", False),
+    ("loaded", "deactivating", 0, "", False),
+    ("not-found", "inactive\nActiveState=active", 0, "", False),
+    ("not-found", "inactive", "timeout", "", False),
+])
+def test_ordinary_resume_requires_collected_unit(
+    control, config, monkeypatch, rid, load, active, code, stderr, allowed
+):
+    def probe(command, **kwargs):
         assert command == [
-            config.systemctl, "is-active", "--quiet", f"pastexam-deployment-{rid}.service"
+            config.systemctl, "show", "--property=LoadState", "--property=ActiveState",
+            f"pastexam-deployment-{rid}.service",
         ]
-        return subprocess.CompletedProcess(command, 3, "", "")
+        if code == "timeout":
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        body = f"ActiveState={active}\nLoadState={load}\n"
+        return subprocess.CompletedProcess(command, code, body, stderr)
 
-    monkeypatch.setattr(control.subprocess, "run", inactive)
-    assert not control.DeploymentController(config)._worker_is_active(rid)
+    monkeypatch.setattr(control.subprocess, "run", probe)
+    assert control.DeploymentController(config)._worker_is_active(rid) is not allowed
 
 
 @pytest.mark.parametrize("start,end,allowed", [(-1, 1, False), (2, 1, False), (0, 0, True)])
@@ -2322,3 +2361,369 @@ def test_historical_resume_requires_ordered_completion(
         with pytest.raises(control.DeploymentError, match="chronology"):
             c.rollback_worker(req.request_id)
     assert c.store.load_active() == old
+
+
+def _ordinary_finalization_failure(control, config, monkeypatch, operation, location, fault):
+    """Run one ordinary cutover, then fail an atomic write during finalization."""
+    config = replace(
+        config, backup_root=config.state_root.parent / "backups", runtime_verification=True
+    )
+    rollback = operation == "rollback"
+    rid = "rollback-100" if rollback else "activation-100"
+    request = replace(_request(control, request_id=rid), operation=operation)
+    target = _candidate(control, config, request, preparation=request.source_ci_run_id)
+    if rollback:
+        digest = control.sha256_file(target / "release-manifest.env")
+        (target / ".activated").write_text(f"{digest}\n", encoding="utf-8")
+
+    prior = _active(control, config)
+    current = Path(prior.active_release_directory)
+    _runtime_manifest(
+        prior,
+        {
+            "pastexam-backend": "ghcr.io/example/app:previous-backend@sha256:" + "a" * 64,
+            "pastexam-frontend": "ghcr.io/example/app:previous-frontend@sha256:" + "b" * 64,
+            "pastexam-nginx": f"nginx:1.29.2@{control.NGINX_DIGEST}",
+        },
+    )
+    prior = replace(
+        prior,
+        manifest_sha256=control.sha256_file(current / "release-manifest.env"),
+        database_revision="c3f8a1d6e9b2",
+        previous_active_sha=request.target_sha if rollback else None,
+    )
+    (current / ".activated").write_text(f"{prior.manifest_sha256}\n", encoding="utf-8")
+    calls = []
+    controller = control.DeploymentController(
+        config,
+        dispatch_worker=lambda key, *, rollback=False, finalize_only=False: calls.append(
+            (key, rollback, finalize_only)
+        ),
+    )
+    controller.store.seed_active(prior)
+    controller.preflight = lambda sha, req: control.verify_candidate(
+        config, sha, req, allow_activated=rollback
+    )
+    monkeypatch.setattr(control, "_live_database_revision", lambda **kw: prior.database_revision)
+
+    def run(command, **kwargs):
+        if command[:2] == ["docker", "inspect"]:
+            manifest = control.read_env_file(current / "release-manifest.env")
+            images = {
+                f"pastexam-{name}": manifest[f"{name}_image"]
+                for name in ("backend", "frontend", "nginx")
+            }
+            assert command[2:] == list(images)
+            runtime = replace(prior, active_release_directory=str(current))
+            body = json.dumps(_runtime_inspect(runtime, images))
+            return subprocess.CompletedProcess(command, 0, body, "")
+        if command[0] == "curl":
+            assert command[-1] in (config.internal_health_url, config.external_health_url)
+            return subprocess.CompletedProcess(command, 0, "", "")
+        assert command[0] == config.systemctl
+        assert command[-1] == f"pastexam-deployment-{rid}.service"
+        assert command[1] == "show"
+        body = "LoadState=not-found\nActiveState=inactive\n"
+        return subprocess.CompletedProcess(command, 0, body, "")
+
+    def cutover(payload, candidate):
+        nonlocal current
+        assert current != target, "a recovery worker must not repeat cutover"
+        current = target
+        _fake_engine_success(
+            control, controller, payload, candidate, database_revision=prior.database_revision,
+            started_at=payload["created_at"], completed_at=control.utc_now(),
+        )
+
+    monkeypatch.setattr(control.subprocess, "run", run)
+    controller._invoke_engine = cutover
+    start = controller.rollback_start if rollback else controller.start
+    worker = controller.rollback_worker if rollback else controller.worker
+    assert not start(request)["worker_dispatched"]
+    assert calls == [(rid, rollback, False)]
+    calls.clear()
+    terminal = "ROLLED_BACK" if rollback else "ACTIVE"
+    fail_at = {
+        "receipt": config.receipts_dir / f"{rid}.json",
+        "ledger": config.active_ledger,
+        "views": config.active_env,
+        "request": controller.store._request_path(rid),
+    }[location]
+    failures = []
+    replace_file = os.replace
+
+    def interrupt(src, dst):
+        selected = Path(dst) == fail_at and (
+            location != "request" or json.loads(Path(src).read_bytes())["state"] == terminal
+        )
+        if selected or (fault == "storage" and failures):
+            failures.append(dst)
+            if fault == "storage":
+                # Full disk also prevents recording the finalization retry phase.
+                raise OSError(errno.ENOSPC, "synthetic storage failure")
+            raise control.DeploymentError("synthetic finalization failure")
+        return replace_file(src, dst)
+
+    with monkeypatch.context() as storage:
+        storage.setattr(os, "replace", interrupt)
+        with pytest.raises(control.DeploymentError, match="finalization") as error:
+            worker(rid)
+    assert failures and failures[0] == fail_at
+    row = controller.store.load_request(rid)
+    assert row["worker_dispatched"] is True
+    assert row["state"] == ("ROLLING_BACK" if rollback else "ACTIVATING")
+    if fault == "storage":
+        assert "storage failure" in str(error.value)
+        assert failures[1:] == [controller.store._request_path(rid)]
+        assert row["phase"] == ("rollback-engine" if rollback else "engine")
+    else:
+        assert row["phase"] == "finalization-retry-required"
+        assert row["failure"]["code"] == "finalization-failed"
+    assert current == target and controller._engine_evidence_path(rid).is_file()
+    controller._invoke_engine = lambda *args: pytest.fail("resume must never repeat cutover")
+    return controller, request, prior, calls
+
+
+@pytest.mark.parametrize("operation", ["activate", "rollback"])
+@pytest.mark.parametrize("location", ["receipt", "ledger", "views", "request"])
+@pytest.mark.parametrize("fault", ["storage", "handled"])
+def test_ordinary_finalization_recovery_via_resume(
+    control, config, monkeypatch, operation, location, fault
+):
+    c, req, old, calls = _ordinary_finalization_failure(
+        control, config, monkeypatch, operation, location, fault
+    )
+    rid = req.request_id
+    rollback = operation == "rollback"
+    evidence = c._engine_evidence_path(rid).read_bytes()
+    receipt = c.config.receipts_dir / f"{rid}.json"
+    existing_receipt = receipt.read_bytes() if location != "receipt" else None
+    if location in ("receipt", "ledger"):
+        assert c.store.load_active() == old
+    else:
+        assert c.store.load_active().activation_request_id == rid
+    c.resume(rid)
+    assert calls == [(rid, rollback, True)]
+    worker = c.rollback_worker if rollback else c.worker
+    result = worker(rid, finalize_only=True)
+    assert result["state"] == ("ROLLED_BACK" if rollback else "ACTIVE")
+    after = c.store.load_active()
+    assert after.activation_request_id == rid and after.active_sha == req.target_sha
+    assert after.previous_active_sha == old.active_sha
+    assert after.database_revision == old.database_revision
+    assert c._engine_evidence_path(rid).read_bytes() == evidence
+    assert result["receipt_sha256"] == after.receipt_sha256 == control.sha256_file(receipt)
+    if existing_receipt is not None:
+        assert receipt.read_bytes() == existing_receipt
+    c.store.verify_active_views(after)
+    assert c.status()["active"]["active_sha"] == req.target_sha
+    assert c.resume(rid) == result
+    assert calls == [(rid, rollback, True)]
+
+
+@pytest.mark.parametrize("operation", ["activate", "rollback"])
+@pytest.mark.parametrize("fault", [
+    "engine", "target", "schema", "count", "time", "failure", "marker", "symlink",
+    "outside", "backup", "receipt", "db", "restart", "duplicate", "health", "newer",
+    "phase", "cause", "predecessor", "undispatched", "prepared", "busy",
+])
+def test_ordinary_resume_rejects_ambiguous_completion(
+    control, config, monkeypatch, operation, fault
+):
+    c, req, old, calls = _ordinary_finalization_failure(
+        control, config, monkeypatch, operation, "receipt",
+        "handled" if fault == "cause" else "storage",
+    )
+    rid = req.request_id
+    path = c._engine_evidence_path(rid)
+    proof = json.loads(path.read_bytes())
+    receipt = config.receipts_dir / f"{rid}.json"
+    row = c.store.load_request(rid)
+    if fault == "engine":
+        path.rename(path.with_suffix(".missing"))
+    elif fault in {"target", "schema", "count", "time", "outside"}:
+        proof.update({
+            "target": {"target_sha": old.active_sha},
+            "schema": {"schema_version": True},
+            "count": {"critical_error_count": False},
+            "time": {"started_at": "2000-01-01T00:00:00Z"},
+            "outside": {"minio_manifest": str(config.active_env)},
+        }[fault])
+        control.atomic_write_json(path, proof)
+    elif fault == "failure":
+        c._engine_failure_evidence_path(rid).write_bytes(b"{}")
+    elif fault in {"marker", "symlink", "backup"}:
+        item = (Path(proof["minio_manifest"]) if fault == "backup"
+                else config.releases_root / req.target_sha / ".activated")
+        saved = item.rename(item.with_suffix(".original"))
+        if fault != "marker":
+            item.symlink_to(saved)
+    elif fault == "receipt":
+        receipt.write_bytes(b"{}")
+    elif fault == "db":
+        monkeypatch.setattr(control, "_live_database_revision", lambda **kw: "e" * 12)
+    elif fault == "restart":
+        c._verify_runtime = lambda _: {"backend": {"restart_count": 1}}
+    elif fault == "duplicate":
+        inspect = _runtime_inspect
+
+        def duplicate(active, images):
+            rows = inspect(active, images)
+            return [rows[0], rows[0], rows[2]]
+
+        monkeypatch.setitem(globals(), "_runtime_inspect", duplicate)
+    elif fault == "health":
+        def unavailable():
+            raise control.DeploymentError("health unavailable")
+
+        c._verify_current_health = unavailable
+    elif fault == "newer":
+        c.store.prepare_request(_request(control, request_id="activation-newer"),
+                                previous_active_sha=old.active_sha)
+    elif fault == "busy":
+        c._worker_is_active = lambda _: True
+    else:
+        row.update({
+            "phase": {"phase": "rollback-engine" if operation == "activate" else "engine"},
+            "cause": {"failure": {"code": "unrelated", "message": "no retry"}},
+            "predecessor": {"previous_active_sha": "c" * 40},
+            "undispatched": {"worker_dispatched": False},
+            "prepared": {"state": "PREPARED"},
+        }[fault])
+        control.atomic_write_json(c.store._request_path(rid), row)
+    assert c.resume(rid) == row
+    assert not calls and c.store.load_request(rid) == row
+    assert c.store.load_active() == old
+    c.store.verify_active_views(old)
+    if fault == "receipt":
+        assert receipt.read_bytes() == b"{}"
+    else:
+        assert not receipt.exists()
+
+
+@pytest.mark.parametrize("operation", ["activate", "rollback"])
+@pytest.mark.parametrize("change", ["unhealthy", "evidence", "newer", "prepared", "dispatch"])
+def test_ordinary_worker_rechecks_without_consuming_retry(
+    control, config, monkeypatch, operation, change
+):
+    c, req, old, calls = _ordinary_finalization_failure(
+        control, config, monkeypatch, operation, "receipt", "storage"
+    )
+    rid = req.request_id
+    row = c.store.load_request(rid)
+    rollback = operation == "rollback"
+    worker = c.rollback_worker if rollback else c.worker
+    if change == "dispatch":
+        def failed_dispatch(*args, **kwargs):
+            raise control.DeploymentError("late dispatch failure")
+
+        c.dispatch_worker = failed_dispatch
+        with pytest.raises(control.DeploymentError, match="late dispatch"):
+            c.resume(rid)
+    else:
+        assert c.resume(rid) == row and calls == [(rid, rollback, True)]
+        if change == "unhealthy":
+            def unavailable():
+                assert config.mutation_lock.resolve() in control._HELD_LOCKS
+                raise control.DeploymentError("health offline")
+
+            c._verify_current_health = unavailable
+        elif change == "evidence":
+            c._engine_evidence_path(rid).write_bytes(b"{}")
+        elif change == "newer":
+            c.store.prepare_request(_request(control, request_id="activation-newer"),
+                                    previous_active_sha=old.active_sha)
+        else:
+            row.update(state="PREPARED", phase="prepared")
+            control.atomic_write_json(c.store._request_path(rid), row)
+        reason = {"unhealthy": "health offline", "evidence": "unexpected schema",
+                  "newer": "newer production", "prepared": "cannot start"}
+        with pytest.raises(control.DeploymentError, match=reason[change]):
+            worker(rid, finalize_only=True)
+    assert c.store.load_request(rid) == row and c.store.load_active() == old
+    assert not (config.receipts_dir / f"{rid}.json").exists()
+    if change == "unhealthy":
+        del c._verify_current_health
+        c.resume(rid)
+        assert calls == [(rid, rollback, True)] * 2
+        assert worker(rid, finalize_only=True)["state"] == ("ROLLED_BACK" if rollback else "ACTIVE")
+
+
+@pytest.mark.parametrize("operation", ["activate", "rollback"])
+@pytest.mark.parametrize("fault", ["absent", "workflow", "renamed", "checksum"])
+def test_committed_recovery_requires_matching_receipt_and_workflow(
+    control, config, monkeypatch, operation, fault
+):
+    c, req, _, _ = _ordinary_finalization_failure(
+        control, config, monkeypatch, operation, "views", "storage"
+    )
+    record = c.store.load_active()
+    receipt = Path(record.receipt_reference)
+    if fault == "absent":
+        record = replace(record, receipt_reference=None, receipt_sha256=None)
+    elif fault == "workflow":
+        record = replace(record, activation_workflow={"run_id": 1234, "run_attempt": 1})
+    elif fault == "renamed":
+        record = replace(record, receipt_reference=str(receipt.rename(receipt.with_suffix(".other"))))
+    else:
+        receipt.write_bytes(b"{}")
+    control.atomic_write_json(config.active_ledger, control.asdict(record))
+    before = c.store.load_request(req.request_id)
+    views = config.active_env.read_bytes(), config.active_link.resolve()
+    worker = c.rollback_worker if operation == "rollback" else c.worker
+    with pytest.raises(control.DeploymentError, match="authority|receipt"):
+        worker(req.request_id, finalize_only=True)
+    assert c.store.load_request(req.request_id) == before and c.store.load_active() == record
+    assert views == (config.active_env.read_bytes(), config.active_link.resolve())
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+@pytest.mark.parametrize("retry", [False, True])
+def test_only_recovery_dispatch_carries_internal_finalize_flag(
+    control, config, monkeypatch, rollback, retry
+):
+    rid = "rollback-100" if rollback else "activation-100"
+    commands = []
+
+    def capture(command, **kwargs):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(control.subprocess, "run", capture)
+    c = control.DeploymentController(config)
+    c._systemd_dispatch(rid, rollback=rollback, finalize_only=retry)
+    command, = commands
+    assert command[0] == config.systemd_run
+    args = command[command.index(str(CONTROL_PATH.resolve())) + 1:]
+    parsed = control._parser().parse_args(args)
+    assert parsed.command == ("rollback-worker" if rollback else "worker")
+    assert parsed.request_id == rid and parsed.finalize_only is retry
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+@pytest.mark.parametrize("late_error", [False, True])
+def test_launcher_cannot_overwrite_acknowledged_progress(control, config, rollback, late_error):
+    c = control.DeploymentController(config)
+    active = _active(control, config)
+    c.store.seed_active(active)
+    req = replace(_request(control), operation="rollback" if rollback else "activate")
+    c.store.prepare_request(req, previous_active_sha=active.active_sha)
+    state = "ROLLING_BACK" if rollback else "ACTIVATING"
+    progress = []
+
+    def dispatched(rid, **kwargs):
+        assert kwargs.get("rollback", False) is rollback
+        with control.MutationLock(config.mutation_lock):
+            c.store.mark_worker_dispatched(rid)
+            progress.append(c.store.transition(rid, state, phase="worker-started"))
+        c.store._write_request = lambda *_: pytest.fail("stale launcher write")
+        if late_error:
+            raise control.DeploymentError("launcher exited late")
+
+    c.dispatch_worker = dispatched
+    if late_error:
+        with pytest.raises(control.DeploymentError, match="launcher exited late"):
+            c._dispatch_initial(req)
+    else:
+        assert c._dispatch_initial(req) == progress[0]
+    assert c.store.load_request(req.request_id) == progress[0]

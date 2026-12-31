@@ -454,18 +454,40 @@ compatibility views. If the process stops between those writes, the next
 worker invocation verifies the committed ledger, runtime, marker, and receipt,
 repairs only the compatibility views, and completes the original request
 without rerunning backup or activation. A repeated identical request is a
-status lookup; conflicting reuse is rejected. A systemd-owned worker continues
-after SSH/runner disconnect, and a receipt-finalization retry uses existing
-engine evidence without rerunning backup or activation. During polling, the
-workflow periodically asks the controller to resume. The original worker must
-be inactive. For a historical request its transient unit must also be unloaded,
-including when the ledger has already committed. Ordinary requests require
-the committed target ledger or an explicit finalization-retry phase.
-A [historical rollback](runbooks/historical-rollback.md#revocation-and-interrupted-operations)
-may also recover from a missing retry marker after a storage failure. If the
-ledger has not advanced, the controller must prove the original engine
-completed and the target is healthy before redispatch and again under the
-worker lock. No recovery worker can repeat the historical cutover.
+status lookup. Conflicting reuse is rejected.
+
+### Recovering an interrupted finalization
+
+A systemd worker continues after SSH or runner disconnect. Only the worker
+acknowledges dispatch under the mutation lock. An initial response may still
+show `PREPARED` with `worker_dispatched=false`. That response never authorizes
+another start. During polling the workflow periodically asks the controller
+to `resume` the same request. This applies to activation, ordinary rollback
+and [historical rollback](runbooks/historical-rollback.md#revocation-and-interrupted-operations).
+Only an acknowledged, in-progress request with a collected transient unit
+qualifies. The controller requires a successful `systemctl show` reporting
+`LoadState=not-found` and `ActiveState=inactive`. An activating oneshot,
+an ambiguous response or a probe error blocks redispatch.
+
+- **Before ledger commit**, a storage failure can leave the original
+  `engine` or `rollback-engine` phase if the `finalization-retry-required`
+  update also fails. Neither phase proves success. Under the mutation lock
+  the controller verifies the request and predecessor, candidate, activation
+  marker, complete engine evidence and chronology, backup references, any
+  existing receipt, database revision, target runtime with zero restarts
+  and internal and external health. Failure evidence, a conflicting receipt
+  or a newer or same-time request blocks recovery. Historical rollback also
+  requires the original spent checkpoint and historical evidence.
+- **After ledger commit**, only the exact committed request can repair views
+  and finish. The worker checks the runtime, predecessor, workflow identity,
+  release marker and matching checksummed receipt before repairing views.
+
+Redispatch passes an internal `--finalize-only` flag. The worker rechecks
+authority under the lock and cannot start the engine, repeat backup or
+switch containers. If a second probe fails, preserve the request for a fresh
+check. When polling ends or evidence disagrees, inspect the original request,
+ledger, receipts, engine records and running containers before further action.
+Do not send a new start, clear markers or edit the ledger to force recovery.
 
 An engine process that exits unsuccessfully may also atomically leave root-only
 sanitized failure evidence at `requests/<request-id>.failure.json`. This record is

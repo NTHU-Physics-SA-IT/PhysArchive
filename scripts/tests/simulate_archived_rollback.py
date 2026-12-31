@@ -249,9 +249,11 @@ def synthetic(control, root: Path, b: Binding, revision: str, files: dict[str, b
 
     good = request(3)
     prepared = controller.rollback_start(good)
-    require(prepared["state"] == "PREPARED" and prepared["worker_dispatched"],
-            "Controller did not prepare the simulated request.")
+    require(prepared["state"] == "PREPARED" and not prepared["worker_dispatched"]
+            and dispatched[-1] == (good.request_id, True),
+            "Controller did not prepare and dispatch the simulated request.")
     result = controller.rollback_worker(good.request_id)
+    require(result["worker_dispatched"], "Worker did not acknowledge the request.")
     final = store.load_active()
     store.verify_active_views(final)
     require(result["state"] == "ROLLED_BACK" and final.active_sha == target
