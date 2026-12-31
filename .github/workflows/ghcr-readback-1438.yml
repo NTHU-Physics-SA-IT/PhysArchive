@@ -1,0 +1,94 @@
+name: GHCR readback for main 1438
+
+on:
+  push:
+    branches: [diagnostics/ghcr-readback-1438]
+
+permissions:
+  packages: read
+  actions: read
+
+jobs:
+  pull:
+    if: github.repository_id == '1271339534' && github.actor == 'chou-chuan-chuan'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Read retained images and the new candidate without starting containers
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          export DOCKER_CONFIG
+          DOCKER_CONFIG="$(mktemp -d /dev/shm/physarchive-XXXXXXXX)"
+          trap 'rm -f -- "$DOCKER_CONFIG/config.json" && rmdir -- "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin >/dev/null
+          python3 -IBS - <<'PYTHON'
+          import hashlib, json, os, re, subprocess, sys, time
+
+          repo = "ghcr.io/nthu-physics-sa-it/pastexam"
+          main = "8ed2a19314bb724097bdf35637f9326c2581779b"
+          retained = [
+              ("active-frontend", "frontend-a67eccf55dd3b9fec5392972334d94312fd835f3", "12cdd19e6f8e47fac0262034eadcab5725db9baa75e82b37b14c7efa505c8ee5"),
+              ("active-backend", "backend-a67eccf55dd3b9fec5392972334d94312fd835f3", "228b319ab9b19d6755cbff9f77ab27def6d20bb58e70003fbf1f70f3b7a2a6b1"),
+              ("previous-frontend", "frontend-30b37e2ca2efd11e662c122b9c0cc888f5590596", "61765a4f34004cad894d03c56b36d49954e752a8f73e3805d40315f72aa2e3ac"),
+              ("previous-backend", "backend-30b37e2ca2efd11e662c122b9c0cc888f5590596", "0a2705d42d3f37e0b599fb2629f2e2382b0f19fdae3f57d673ad74b062e2612d"),
+              ("main1435-frontend", "frontend-5f9bf5672dec9ef90c6025db41b0be6ef0953b61", "22dcc6893d8b4e8da96dbceb095f007e4540a8ed1a2686d1c12459b802322839"),
+              ("main1435-backend", "backend-5f9bf5672dec9ef90c6025db41b0be6ef0953b61", "f8256c9b523374e2bac6688376143b60d06b4650d7e475c6e18f47ab8cbee3e6"),
+          ]
+          failures = []
+
+          def docker(*args):
+              env = {k: os.environ[k] for k in ("PATH", "HOME", "DOCKER_CONFIG")}
+              return subprocess.run(["docker", *args], env=env, stdin=subprocess.DEVNULL,
+                                    capture_output=True, check=True, timeout=300).stdout
+
+          def check(name, tag, expected):
+              stage = "pull"
+              try:
+                  data = docker("pull", "--platform=linux/amd64", repo + ":" + tag)
+                  stage = "digest"
+                  digest, = re.findall(rb"(?m)^Digest: (sha256:[0-9a-f]{64})\s*$", data)
+                  evidence = hashlib.sha256(digest).hexdigest()
+                  if expected and evidence != expected:
+                      raise ValueError
+                  ref = repo + "@" + digest.decode("ascii")
+                  stage = "pinned-pull"
+                  docker("pull", "--platform=linux/amd64", ref)
+                  stage = "platform"
+                  image, = json.loads(docker("image", "inspect", ref))
+                  if (image["Os"], image["Architecture"]) != ("linux", "amd64"):
+                      raise ValueError
+                  if ref not in image["RepoDigests"] or not image["RootFS"]["Layers"]:
+                      raise ValueError
+                  print("VERIFIED", name, evidence, len(image["RootFS"]["Layers"]), flush=True)
+              except (ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                  failures.append(name)
+                  print("FAILED", name, stage, flush=True)
+
+          for args in retained:
+              check(*args)
+
+          # The fixed main run can still be building when this independent branch is pushed.
+          for _ in range(30):
+              result = subprocess.run(["gh", "api", "repos/NTHU-Physics-SA-IT/PhysArchive/actions/runs/52924770397"],
+                                      capture_output=True, timeout=25, check=True)
+              run = json.loads(result.stdout)
+              if (run["head_sha"], run["head_branch"], run["event"], run["run_attempt"]) != (main, "main", "push", 1):
+                  sys.exit("Unexpected main identity")
+              if run["status"] == "completed":
+                  if run["conclusion"] != "success":
+                      sys.exit("Main CI did not succeed")
+                  break
+              time.sleep(30)
+          else:
+              sys.exit("Main not ready within the allotted window")
+
+          # Compare the two returned fingerprints to the independent main artifacts locally.
+          for component in ("frontend", "backend"):
+              check("main1438-" + component, component + "-" + main, None)
+          if failures:
+              sys.exit("Incomplete GHCR readback")
+          PYTHON
