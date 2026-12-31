@@ -1,6 +1,6 @@
 # Historical rollback with missing original artifacts
 
-Status: Active procedure, exception disabled by default
+Status: Active procedure. Verify enrollment on protected main before use.
 
 This procedure concerns two retained releases only. Neither this document
 nor a successful test grants production authority. Keep the regular
@@ -32,8 +32,10 @@ Before any use, separately review and authorize each of the following.
    Verify their installed digests. Old wrappers reject the new commands.
    Drain existing operations before changing the framework.
 2. Review the exact [policy](../../scripts/ci/production_historical_policy.json)
-   through protected main. It ships with `enabled=false` and no operator.
-   Enrollment replaces `operator` with an object containing exactly
+   on protected main. A proposed enrollment has no effect before merge.
+   To disable the exception, set `enabled=false` and `operator=null` and
+   follow the revocation procedure below for any outstanding approval.
+   Enrollment sets `operator` to an object containing exactly
    `login` (lowercase deployer login) and `key` (one bare Ed25519 public key
    without a comment) and explicitly enables the policy. The normal deployer
    allowlist remains mandatory. Verify key ownership and fingerprint out of
@@ -46,6 +48,12 @@ Before any use, separately review and authorize each of the following.
    sign and separately authorize the host, with no second-person guarantee.
    Never allow the runner to publish the host checkpoint. If operator
    credentials or either trust boundary may be compromised, stop.
+
+Before leaving the current release, check the return path independently.
+After a rollback from `a67eccf5` to `30b37e2c`, the latter cannot satisfy
+the descendant requirement for a historical return to `a67eccf5`.
+For a new successor, retain both original Actions artifacts and verify
+its ordinary rollback eligibility before relying on a return to it.
 
 ## Prepare evidence without granting permission
 

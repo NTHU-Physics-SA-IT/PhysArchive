@@ -529,7 +529,8 @@ must not be replaced by the rollback target SHA for this actor check.
 
 The default `github-original` route requires both original Actions artifacts.
 The separately selected [historical exception](runbooks/historical-rollback.md)
-is disabled in the shipped policy. It requires a separately installed
+requires an enabled [operator policy](../scripts/ci/production_historical_policy.json)
+on protected main. An open policy PR grants no authority. Each use still requires a separately installed
 controller, one authorized operator's dedicated signature and a matching
 root-controlled host checkpoint. The new controller reserves the two
 captured targets for this route. No failed download selects it. All other
