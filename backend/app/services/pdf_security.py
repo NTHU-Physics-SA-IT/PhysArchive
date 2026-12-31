@@ -768,7 +768,7 @@ def _is_safe_additional_actions(
 def _find_forbidden_features(pdf: Any, pikepdf: Any) -> set[str]:
     forbidden: set[str] = set()
     stack = list(pdf.objects)
-    seen: set[tuple[Any, ...]] = set()
+    seen: dict[tuple[Any, ...], object | None] = {}
     catalog_identity = _object_identity(pdf.Root)
     page_identities = {_object_identity(page.obj) for page in pdf.pages}
 
@@ -778,7 +778,8 @@ def _find_forbidden_features(pdf: Any, pikepdf: Any) -> set[str]:
             identity = _object_identity(value)
             if identity in seen:
                 continue
-            seen.add(identity)
+            # Keep direct wrappers alive so Python cannot reuse their IDs mid-walk.
+            seen[identity] = value if identity[0] == "direct" else None
 
         if isinstance(value, (pikepdf.Dictionary, pikepdf.Stream)):
             items = list(value.items())
