@@ -2,6 +2,9 @@
   "schema_version": 1,
   "scope": "production-historical-rollback-v1",
   "repository": "NTHU-Physics-SA-IT/PhysArchive",
-  "enabled": false,
-  "operator": null
+  "enabled": true,
+  "operator": {
+    "login": "chou-chuan-chuan",
+    "key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHvifoTR1tps5kCigJJFOqfzn4ztFHlgJ9ZKDcl9sYMI"
+  }
 }

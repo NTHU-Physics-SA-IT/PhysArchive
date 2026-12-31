@@ -68,9 +68,24 @@ def test_dedicated_signature_binds_immutable_ticket(case):
     assert gate.request_id(statement) == "history-" + digest(encode(statement))
 
 
-def test_inactive_production_policy(case):
+def test_production_policy_rejects_fixture_signature(case):
     with pytest.raises(EvidenceError):
         verify((gate.POLICY.read_bytes(), case[1]))
+
+
+def test_disabled_policy_refuses_enrollment():
+    with pytest.raises(EvidenceError, match="Historical exception disabled"):
+        gate.operator(encode({**gate.CONTEXT, "enabled": False, "operator": None}))
+
+
+def test_operator_policy_uses_an_authorized_deployer_or_is_explicitly_disabled():
+    raw = gate.POLICY.read_bytes()
+    if document(raw).get("enabled") is False:
+        assert document(raw) == {**gate.CONTEXT, "enabled": False, "operator": None}
+        return
+    person = gate.operator(raw)
+    authority = document((ROOT / ".github/production-deploy-authority.json").read_bytes())
+    assert person["login"] in authority["authorized_deployers"]
 
 
 @pytest.mark.parametrize("field,value", [
