@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WRAPPER = ROOT / "scripts" / "pastexam-activate-ssh-wrapper.sh"
 INSTALLER = ROOT / "scripts" / "install-production-activation-framework.sh"
 SHA = "a" * 40
+HISTORY = "history-" + "1" * 64
 
 
 def _bash() -> Path:
@@ -74,6 +75,8 @@ def _invoke(
         "reconcile-activation activation-123-1",
         f"rollback-preflight {SHA} 123 1",
         f"rollback-start {SHA} rollback-123-1 123 1 456 1",
+        f"historical-check {SHA} {HISTORY} 123 1 456 1",
+        f"historical-start {SHA} {HISTORY} 123 1 456 1",
     ],
 )
 def test_wrapper_allows_only_exact_control_grammar(
@@ -101,6 +104,14 @@ def test_wrapper_allows_only_exact_control_grammar(
         f"start {SHA} activation-123-1 123 1 456 1 extra",
         f"start {'A' * 40} activation-123-1 123 1 456 1",
         f"start {SHA} bad 123 1 456 1",
+        f"start {SHA} {HISTORY} 123 1 456 1",
+        f"rollback-start {SHA} {HISTORY} 123 1 456 1",
+        f"historical-start {SHA} rollback-123 123 1 456 1",
+        f"historical-start {SHA} {HISTORY} 123 1 456 2",
+        f"historical-check {SHA} {HISTORY} 123 2 456 1",
+        f"historical-check {SHA} {HISTORY[:-1]} 123 1 456 1",
+        f"historical-start {SHA} {HISTORY} 123 1 456 1 extra",
+        f"historical-check {SHA} {HISTORY} 123 1 456 1\nstatus",
         f"preflight {SHA} 0 1",
         f"observe {SHA} 123 0",
         f"observe {SHA} 123 1 extra",

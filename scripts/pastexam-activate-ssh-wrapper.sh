@@ -30,9 +30,16 @@ case "${arguments[0]}:${#arguments[@]}" in
   start:7|rollback-start:7)
     [[ "${arguments[1]}" =~ $sha ]] || deny
     [[ "${arguments[2]}" =~ $request_id ]] || deny
+    [[ "${arguments[2]}" != history-* ]] || deny
     for index in 3 4 5 6; do
       [[ "${arguments[$index]}" =~ $positive_integer ]] || deny
     done
+    ;;
+  historical-check:7|historical-start:7)
+    [[ "${arguments[1]}" =~ $sha ]] || deny
+    [[ "${arguments[2]}" =~ ^history-[0-9a-f]{64}$ ]] || deny
+    [[ "${arguments[3]}" =~ $positive_integer && "${arguments[4]}" == 1 ]] || deny
+    [[ "${arguments[5]}" =~ $positive_integer && "${arguments[6]}" == 1 ]] || deny
     ;;
   request-status:2|receipt:2|resume:2|reconcile-activation:2)
     [[ "${arguments[1]}" =~ $request_id ]] || deny

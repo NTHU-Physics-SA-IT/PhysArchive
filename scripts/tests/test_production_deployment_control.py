@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
+import os
+import subprocess
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -95,7 +99,9 @@ def _request(control, target: str = "b" * 40, request_id: str = "activation-100-
     )
 
 
-def _candidate(control, config, request, *, legacy_nginx: bool = False) -> Path:
+def _candidate(
+    control, config, request, *, legacy_nginx: bool = False, preparation: int = 88
+) -> Path:
     release = config.releases_root / request.target_sha
     release.mkdir()
     frontend_digest = "sha256:" + "1" * 64
@@ -133,7 +139,7 @@ def _candidate(control, config, request, *, legacy_nginx: bool = False) -> Path:
     manifest = release / "release-manifest.env"
     manifest_source = (
         f"release_sha={request.target_sha}\n"
-        "workflow_run_id=88\nworkflow_run_attempt=1\n"
+        f"workflow_run_id={preparation}\nworkflow_run_attempt=1\n"
         f"source_ci_run_id={request.source_ci_run_id}\n"
         f"source_ci_run_attempt={request.source_ci_run_attempt}\n"
         f"frontend_image=ghcr.io/example/app:frontend-{request.target_sha}@{frontend_digest}\n"
@@ -146,12 +152,17 @@ def _candidate(control, config, request, *, legacy_nginx: bool = False) -> Path:
             f"nginx_image=nginx:1.29.2@{nginx_digest}\n"
             f"nginx_image_digest={nginx_digest}\n"
         )
+    if preparation != 88:
+        manifest_source += (
+            f"source_archive_sha256={'3' * 64}\n"
+            f"release_files_sha256={control.sha256_file(files_path)}\n"
+        )
     manifest.write_text(manifest_source, encoding="utf-8")
     receipt = {
         "schema_version": 1,
         "kind": "production-candidate-preparation",
         "source_sha": request.target_sha,
-        "workflow_run_id": 88,
+        "workflow_run_id": preparation,
         "workflow_run_attempt": 1,
         "source_ci_run_id": request.source_ci_run_id,
         "source_ci_run_attempt": request.source_ci_run_attempt,
@@ -1748,3 +1759,326 @@ def test_crash_after_ledger_commit_reconciles_views_without_rerunning_engine(
     assert result["phase"] == "finalized-recovery"
     assert config.active_link.resolve() == Path(committed.active_release_directory)
     assert engine_calls == [request.request_id]
+
+
+def _historical(control, config, monkeypatch, *, older=False):
+    # Build two real controller transitions in the isolated store. Nothing on
+    # the test machine is inspected or deployed.
+    config = replace(config, backup_root=config.state_root.parent / "backups")
+    controller = control.DeploymentController(config, dispatch_worker=lambda *a, **k: None)
+    store = controller.store
+    store.seed_active(replace(_active(control, config), database_revision="c3f8a1d6e9b2"))
+    target, source, activated, attempt = (
+        ("30b37e2ca2efd11e662c122b9c0cc888f5590596", 35446646324, 35450514899, 2)
+        if older else
+        ("a67eccf55dd3b9fec5392972334d94312fd835f3", 35482683696, 37095395635, 1)
+    )
+    retained = control.RequestContract(
+        1, f"activation-{activated}", "activate", target, source, 1, activated, attempt
+    )
+    controller.preflight = lambda sha, req: control.verify_candidate(config, sha, req)
+    controller._invoke_engine = lambda payload, candidate: _fake_engine_success(
+        control, controller, payload, candidate
+    )
+    for op in (retained, _request(control)):
+        _candidate(control, config, op, preparation=op.source_ci_run_id)
+        controller.start(op)
+        assert controller.worker(op.request_id)["state"] == "ACTIVE"
+    ledger = store.load_active()
+    receipt = config.receipts_dir / f"{retained.request_id}.json"
+    candidate = json.loads(
+        (config.releases_root / target / "candidate-receipt.json").read_bytes()
+    )
+    now = int(time.time())
+    statement = {
+        "schema_version": 1, "scope": "production-historical-rollback-v1",
+        "repository": "NTHU-Physics-SA-IT/PhysArchive", "main_sha": "c" * 40,
+        "actor": "operator-a", "policy_sha256": "7" * 64, "issued_at": now,
+        "expires_at": now + 1800, "active_sha": ledger.active_sha,
+        "active_receipt_sha256": ledger.receipt_sha256, "target_sha": target,
+        "source_ci_run_id": source, "source_ci_run_attempt": 1,
+        "database_revision": ledger.database_revision,
+        "manifest_sha256": candidate["release_manifest_sha256"],
+        "candidate_receipt_sha256": control.sha256_file(
+            config.releases_root / target / "candidate-receipt.json"
+        ),
+        "package_sha256": candidate["package_sha256"],
+        "image_digests": candidate["image_digests"], "activation_request_id": retained.request_id,
+        "activation_receipt_sha256": control.sha256_file(receipt),
+        "evidence_sha256": "8" * 64, "original_ci_artifacts_available": False,
+        "original_archive_verified": False,
+    }
+    authorization = config.state_root / "historical-rollback.json"
+    control.atomic_write_json(authorization, statement)
+    request = control.RequestContract(
+        1, "history-" + control.sha256_file(authorization), "rollback", target, source, 1, 101, 1
+    )
+    controller.preflight = lambda sha, req: control.verify_candidate(
+        config, sha, req, allow_activated=True
+    )
+    monkeypatch.setattr(control, "_live_database_revision", lambda **kw: ledger.database_revision)
+
+    def inspect_image(command, **kwargs):
+        assert command[:3] == ["docker", "image", "inspect"]
+        assert "@sha256:" in command[-1] and "--format" in command
+        assert kwargs["timeout"] <= 15
+        return subprocess.CompletedProcess(command, 0, "linux/amd64\n", "")
+
+    monkeypatch.setattr(control.subprocess, "run", inspect_image)
+    return controller, request, authorization, statement
+
+
+@pytest.mark.parametrize("older", [False, True])
+def test_historical_readonly_check_and_single_consumption(control, config, monkeypatch, older):
+    c, req, path, _ = _historical(control, config, monkeypatch, older=older)
+    before = {p: p.read_bytes() for p in config.state_root.rglob("*") if p.is_file()}
+    assert c.historical_check(req) == {
+        "schema_version": 1, "outcome": "historical-match", "request_id": req.request_id,
+    }
+    assert before == {p: p.read_bytes() for p in config.state_root.rglob("*") if p.is_file()}
+    with control.MutationLock(config.mutation_lock), pytest.raises(control.DeploymentError):
+        c.historical_start(req)
+    assert c.historical_start(req)["state"] == "PREPARED"
+    with pytest.raises(control.DeploymentError):
+        c.historical_start(req)
+    assert (config.requests_dir / f"{req.request_id}.checkpoint").read_bytes() == path.read_bytes()
+    result = c.rollback_worker(req.request_id)
+    assert result["state"] == "ROLLED_BACK"
+    assert c.rollback_worker(req.request_id) == result
+    assert c.store.load_active().active_sha == req.target_sha
+
+
+@pytest.mark.parametrize("field,value", [
+    ("schema_version", True), ("extra", 0), ("main_sha", "none"),
+    ("scope", "offline-test"), ("actor", "bot[bot]"), ("policy_sha256", None),
+    ("active_sha", "e" * 40), ("active_receipt_sha256", "1" * 64),
+    ("source_ci_run_attempt", True), ("source_ci_run_id", 43),
+    ("activation_receipt_sha256", "1" * 64), ("activation_request_id", "activation-1234"),
+    ("manifest_sha256", "1" * 64), ("candidate_receipt_sha256", "1" * 64),
+    ("package_sha256", "1" * 64), ("database_revision", "0" * 12),
+    ("image_digests", {}), ("expires_at", 0), ("original_archive_verified", True),
+    ("original_ci_artifacts_available", 0), ("evidence_sha256", "none"),
+])
+def test_historical_statement_requires_exact_authority(control, config, monkeypatch, field, value):
+    c, req, path, statement = _historical(control, config, monkeypatch)
+    control.atomic_write_json(path, {**statement, field: value})
+    wrong = replace(req, request_id="history-" + control.sha256_file(path))
+    with pytest.raises(control.DeploymentError):
+        c.historical_check(wrong)
+
+
+@pytest.mark.parametrize("kind", [
+    "missing", "mode", "hardlink", "symlink", "oversize", "changed", "not-canonical",
+    "future", "expired", "owner", "marker-missing", "marker-malformed", "marker-symlink",
+    "missing-activation", "db-drift", "image-missing", "image-arch", "image-timeout",
+])
+def test_historical_checkpoint_and_retention_controls(control, config, monkeypatch, kind):
+    c, req, path, statement = _historical(control, config, monkeypatch)
+    marker = config.releases_root / req.target_sha / ".activated"
+    if kind == "missing":
+        path.unlink()
+    elif kind == "mode":
+        path.chmod(0o644)
+    elif kind == "hardlink":
+        os.link(path, path.with_suffix(".link"))
+    elif kind == "symlink":
+        path.symlink_to(path.rename(path.with_suffix(".original")))
+    elif kind == "oversize":
+        path.write_bytes(b" " * 16385)
+    elif kind == "changed":
+        control.atomic_write_json(path, {**statement, "main_sha": "d" * 40})
+    elif kind == "not-canonical":
+        path.write_bytes(path.read_bytes() + b"\n")
+        req = replace(req, request_id="history-" + control.sha256_file(path))
+    elif kind in ("future", "expired"):
+        issued = int(time.time()) + (500 if kind == "future" else -1800)
+        control.atomic_write_json(path, {**statement, "issued_at": issued, "expires_at": issued + 1800})
+        req = replace(req, request_id="history-" + control.sha256_file(path))
+    elif kind == "owner":
+        monkeypatch.setattr(control.os, "geteuid", lambda: path.stat().st_uid + 1)
+    elif kind == "marker-missing":
+        marker.unlink()
+    elif kind == "marker-malformed":
+        marker.write_bytes(marker.read_bytes().rstrip())
+    elif kind == "marker-symlink":
+        marker.symlink_to(marker.rename(marker.with_suffix(".original")))
+    elif kind == "missing-activation":
+        (config.receipts_dir / (statement["activation_request_id"] + ".json")).unlink()
+    elif kind == "db-drift":
+        monkeypatch.setattr(control, "_live_database_revision", lambda **kw: "1" * 12)
+    else:
+        def unavailable(command, **kwargs):
+            if kind == "image-timeout":
+                raise subprocess.TimeoutExpired(command, 10)
+            return subprocess.CompletedProcess(command, int(kind == "image-missing"), "linux/arm64\n", "")
+        monkeypatch.setattr(control.subprocess, "run", unavailable)
+    with pytest.raises(control.DeploymentError):
+        c.historical_start(req)
+    assert not (config.requests_dir / f"{req.request_id}.json").exists()
+
+
+def test_historical_normal_and_historical_paths_disjoint(control, config, monkeypatch):
+    c, req, path, _ = _historical(control, config, monkeypatch)
+    regular = replace(req, request_id="rollback-101")
+    for bad in (regular, req):
+        with pytest.raises(control.DeploymentError):
+            c.rollback_start(bad)
+    with pytest.raises(control.DeploymentError):
+        c.start(replace(req, operation="activate"))
+    for bad in (regular, replace(req, workflow_run_attempt=2), replace(req, target_sha="e" * 40)):
+        with pytest.raises(control.DeploymentError):
+            c.historical_start(bad)
+    c.store.prepare_request(regular, previous_active_sha=c.store.load_active().active_sha)
+    with pytest.raises(control.DeploymentError):
+        c.rollback_worker(regular.request_id)
+
+
+@pytest.mark.parametrize("stage", ["preflight", "worker", "worker-expiry", "marker", "db", "checkpoint"])
+def test_historical_rechecks_before_dispatch_and_engine(control, config, monkeypatch, stage):
+    c, req, path, statement = _historical(control, config, monkeypatch)
+    before = c.store.load_active()
+    c._invoke_engine = lambda *args: pytest.fail("engine must not run")
+    if stage == "preflight":
+        preflight = c.preflight
+        def revoked(*args):
+            result = preflight(*args)
+            path.unlink()
+            return result
+        c.preflight = revoked
+        with pytest.raises(control.DeploymentError):
+            c.historical_start(req)
+        assert not (config.requests_dir / f"{req.request_id}.json").exists()
+    else:
+        c.historical_start(req)
+        if stage == "worker":
+            path.unlink()
+        elif stage == "worker-expiry":
+            monkeypatch.setattr(control.time, "time", lambda: statement["expires_at"])
+        elif stage == "marker":
+            (config.releases_root / req.target_sha / ".activated").unlink()
+        elif stage == "checkpoint":
+            (config.requests_dir / f"{req.request_id}.checkpoint").unlink()
+        elif stage == "db":
+            monkeypatch.setattr(control, "_live_database_revision", lambda **kw: "1" * 12)
+        with pytest.raises(control.DeploymentError):
+            c.rollback_worker(req.request_id)
+    assert c.store.load_active() == before
+
+
+@pytest.mark.parametrize("failure", [None, "old-runtime", "restarted", "db", "old-receipt"])
+def test_historical_finalization_retry_does_not_authorize_new_engine(
+    control, config, monkeypatch, failure
+):
+    c, req, path, _ = _historical(control, config, monkeypatch)
+    c.historical_start(req)
+    prior = c.store.load_active()
+    observed = []
+
+    def verify_before(record):
+        assert record == prior
+        observed.append(record.active_sha)
+        return {}
+
+    c._verify_runtime = verify_before
+    write = c._write_receipt
+
+    def crash(*args):
+        raise control.DeploymentError("simulated receipt failure")
+
+    c._write_receipt = crash
+    with pytest.raises(control.DeploymentError, match="simulated receipt failure"):
+        c.rollback_worker(req.request_id)
+    assert observed == [prior.active_sha]
+    assert c.store.load_active() == prior
+    c._write_receipt = write
+    path.unlink()
+    c._invoke_engine = lambda *args: pytest.fail("no retry of engine")
+    c._worker_is_active = lambda _: False
+    c.store.mark_worker_dispatched = lambda *_: pytest.fail("no stale dispatch write")
+
+    def verify_after(record):
+        assert record.active_sha == req.target_sha
+        assert record.previous_active_sha == prior.active_sha
+        assert record.active_release_directory == str(config.releases_root / req.target_sha)
+        assert record.manifest_sha256 == control.sha256_file(
+            config.releases_root / req.target_sha / "release-manifest.env"
+        )
+        assert record.activation_request_id == req.request_id
+        observed.append(record.active_sha)
+        if failure == "old-runtime":
+            raise control.DeploymentError("runtime still on old release")
+        return {"backend": {"restart_count": int(failure == "restarted")}}
+
+    c._verify_runtime = verify_after
+    if failure == "db":
+        monkeypatch.setattr(control, "_live_database_revision", lambda **kw: "1" * 12)
+    if failure == "old-receipt":
+        Path(prior.receipt_reference).write_bytes(b"{}\n")
+    assert c.resume(req.request_id)["phase"] == "finalization-retry-required"
+    if failure:
+        with pytest.raises(control.DeploymentError):
+            c.rollback_worker(req.request_id)
+        assert c.store.load_active() == prior
+        assert not (config.receipts_dir / (req.request_id + ".json")).exists()
+    else:
+        assert c.rollback_worker(req.request_id)["state"] == "ROLLED_BACK"
+        assert observed == [prior.active_sha, req.target_sha]
+        assert c.store.load_active().active_sha == req.target_sha
+
+
+def test_historical_resume_dispatch_failure_cannot_rewrite_request(control, config, monkeypatch):
+    c, req, _, _ = _historical(control, config, monkeypatch)
+    c.historical_start(req)
+    c.store.transition(req.request_id, "ROLLING_BACK", phase="finalization-retry-required")
+    state = c.store.load_request(req.request_id)
+    c._worker_is_active = lambda _: False
+
+    def failed_dispatch(*args, **kwargs):
+        raise control.DeploymentError("dispatch error")
+
+    c.dispatch_worker = failed_dispatch
+    with pytest.raises(control.DeploymentError, match="dispatch error"):
+        c.resume(req.request_id)
+    assert c.store.load_request(req.request_id) == state
+
+
+def test_historical_cli_only_emits_safe_check(control, config, monkeypatch, capsys):
+    c, req, path, _ = _historical(control, config, monkeypatch)
+    monkeypatch.setattr(control, "_default_config", lambda: c.config)
+    monkeypatch.setattr(sys, "argv", [
+        str(CONTROL_PATH), "historical-check", req.target_sha, req.request_id,
+        str(req.source_ci_run_id), "1", str(req.workflow_run_id), "1",
+    ])
+    assert control.main() == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "schema_version": 1, "outcome": "historical-match", "request_id": req.request_id,
+    }
+    path.unlink()
+    sys.argv[1] = "historical-start"
+    assert control.main() == 2
+    assert not capsys.readouterr().out
+
+
+def test_historical_cannot_retry_ambiguously_interrupted_engine(control, config, monkeypatch):
+    c, req, _, _ = _historical(control, config, monkeypatch)
+    c.historical_start(req)
+    c.store.transition(req.request_id, "ROLLING_BACK", phase="rollback-engine")
+    c._invoke_engine = lambda *a: pytest.fail("ambiguous rollback may not retry")
+    with pytest.raises(control.DeploymentError, match="Ambiguous"):
+        c.rollback_worker(req.request_id)
+    assert c.store.load_request(req.request_id)["state"] == "FAILED"
+
+
+def test_historical_reload_live_authority_after_slow_queries(control, config, monkeypatch):
+    c, req, path, _ = _historical(control, config, monkeypatch)
+    c.historical_start(req)
+    ledger = c.store.load_active()
+    def revoke(*, docker):
+        assert config.mutation_lock.resolve() in control._HELD_LOCKS
+        path.unlink()
+        return ledger.database_revision
+    monkeypatch.setattr(control, "_live_database_revision", revoke)
+    c._invoke_engine = lambda *a: pytest.fail("revoked checkpoint")
+    with pytest.raises(control.DeploymentError, match="checkpoint unavailable"):
+        c.rollback_worker(req.request_id)
+    assert c.store.load_active() == ledger

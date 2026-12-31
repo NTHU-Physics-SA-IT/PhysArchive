@@ -156,6 +156,9 @@ jobs:
             ../scripts/tests/test_deployment_run_evidence.py \
             ../scripts/tests/test_deployment_vault.py \
             ../scripts/tests/test_evidence_store.py \
+            ../scripts/tests/test_historical_main_full.py \
+            ../scripts/tests/test_historical_permit.py \
+            ../scripts/tests/test_historical_release_facts.py \
             ../scripts/tests/test_candidate_preparation_governance.py \
             ../scripts/tests/test_ci_minio_image.py \
             ../scripts/tests/test_dev_compose_schema_controls.py \

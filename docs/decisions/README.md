@@ -133,3 +133,4 @@ not freeze design forever; they require intentional, reviewable replacement.
 | [ADR-0012](0012-trusted-ruleset-visibility-permission-boundary.md) | Trusted Ruleset Visibility Permission Boundary | Superseded | Historical App permission boundary replaced by ADR-0013 |
 | [ADR-0013](0013-simplified-protected-coordination.md) | Simplified Protected Coordination | Accepted | Main-null semantics and single-owner protected integration lifecycle |
 | [ADR-0014](0014-protected-coordination-exact-state-postmerge-reuse.md) | Protected Coordination Exact-State Postmerge Reuse | Accepted | Exact same-repository protected-integration final-Q reuse after Source Full and PR Full |
+| [ADR-0015](0015-historical-rollback-authority.md) | Historical rollback authority | Proposed | Explicit, disabled exception for two retained releases with missing candidate artifacts |

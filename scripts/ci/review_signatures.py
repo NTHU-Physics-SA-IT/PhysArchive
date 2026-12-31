@@ -1,4 +1,4 @@
-"""Verify one detached offline review signature against an externally pinned key."""
+"""Verify detached OpenSSH signatures against separately pinned keys."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from deployment_evidence import EvidenceError, require
 from evidence_store import MAX_RECORD
 
 NAMESPACE = "physarchive-offline-review-v1"
+HISTORICAL_NAMESPACE = "physarchive-production-historical-rollback-v1"
 _ARMOR = re.compile(
     rb"-----BEGIN SSH SIGNATURE-----\n(?:[A-Za-z0-9+/=]{1,76}\n)+-----END SSH SIGNATURE-----\n?"
 )
@@ -41,7 +42,15 @@ def _write(path: Path, data: bytes) -> None:
 
 
 def verify_signature(signer: str, public_key: str, message: bytes, signature: bytes) -> None:
-    """The caller must bind signer and policy to the exact signed message."""
+    """Offline review signatures must never authorize a live operation."""
+    _verify(signer, public_key, message, signature, NAMESPACE)
+
+
+def verify_historical_signature(signer: str, public_key: str, message: bytes, signature: bytes) -> None:
+    _verify(signer, public_key, message, signature, HISTORICAL_NAMESPACE)
+
+
+def _verify(signer: str, public_key: str, message: bytes, signature: bytes, namespace: str) -> None:
     require(type(signer) is str, "Invalid offline review principal.")
     validate_signers({signer: public_key})
     require(type(message) is bytes and 0 < len(message) <= MAX_RECORD, "Invalid review message.")
@@ -53,11 +62,12 @@ def verify_signature(signer: str, public_key: str, message: bytes, signature: by
             _write(root / "allowed", f"{signer} {public_key}\n".encode("ascii"))
             _write(root / "signature", signature)
             result = subprocess.run(
-                ["/usr/bin/ssh-keygen", "-Y", "verify", "-I", signer, "-n", NAMESPACE,
+                ["/usr/bin/ssh-keygen", "-Y", "verify", "-I", signer, "-n", namespace,
                  "-f", "allowed", "-s", "signature"],
                 cwd=root, env={}, input=message, timeout=10,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
     except (OSError, subprocess.SubprocessError):
         raise EvidenceError("Offline signature verifier unavailable.") from None
-    require(result.returncode == 0, "Offline review signature rejected.")
+    require(result.returncode == 0, "Offline review signature rejected."
+            if namespace == NAMESPACE else "Historical operator signature rejected.")
