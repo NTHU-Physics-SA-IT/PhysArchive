@@ -1718,6 +1718,24 @@ class DeploymentController:
 
     def _worker_is_active(self, request_id: str) -> bool:
         unit = f"pastexam-deployment-{request_id}.service"
+        if request_id.startswith("history-"):
+            # A oneshot can be executing while is-active reports "activating".
+            # Treat the unit as busy until --collect has actually unloaded it.
+            try:
+                state = subprocess.run(
+                    [self.config.systemctl, "show", "--property=LoadState",
+                     "--property=ActiveState", unit],
+                    text=True, capture_output=True, check=False, timeout=5,
+                )
+            except (OSError, UnicodeError, subprocess.TimeoutExpired):
+                return True
+            return not (
+                state.returncode == 0
+                and not state.stderr
+                and sorted(state.stdout.splitlines()) == [
+                    "ActiveState=inactive", "LoadState=not-found"
+                ]
+            )
         process = subprocess.run(
             [self.config.systemctl, "is-active", "--quiet", unit],
             text=True,
@@ -2014,6 +2032,31 @@ class DeploymentController:
             return self.store.load_request(request.request_id)
         return self.store.mark_worker_dispatched(request.request_id)
 
+    def _check_historical_resume(
+        self, request_id: str, request: dict[str, Any], active: ActiveRecord
+    ) -> None:
+        # A full disk can prevent even the retry marker from being committed.
+        # Before scheduling another worker, prove completion without mutating
+        # the request, running the engine, or trusting the phase by itself.
+        with MutationLock(self.config.mutation_lock):
+            if (
+                request["request_id"] != request_id
+                or self.store.load_request(request_id) != request
+                or self.store.load_active() != active
+                or active.active_sha != request["previous_active_sha"]
+            ):
+                raise DeploymentError("Historical request changed before recovery.")
+            self.store.verify_active_views(active)
+            contract = RequestContract(**{key: request[key] for key in REQUEST_CONTRACT_KEYS})
+            _historical_identity(contract)
+            candidate = verify_candidate(
+                self.config, contract.target_sha, contract, allow_activated=True
+            )
+            self._verify_historical(contract, active, candidate, worker=True, finalizing=True)
+            evidence = self._load_engine_evidence(request, candidate)
+            self._validate_engine_database_authority(evidence, candidate, active, rollback=True)
+            self._check_historical_completion(request, active, candidate, evidence)
+
     def resume(self, request_id: str) -> dict[str, Any]:
         request = self.store.load_request(request_id)
         if request["state"] in TERMINAL_STATES:
@@ -2023,7 +2066,24 @@ class DeploymentController:
             request["phase"] == "finalization-retry-required"
             or active.active_sha == request["target_sha"]
         )
-        if not safe_finalization_recovery or self._worker_is_active(request_id):
+        if request_id.startswith("history-"):
+            if (
+                request["request_id"] != request_id
+                or request["operation"] != "rollback"
+                or request["state"] != "ROLLING_BACK"
+                or not request["worker_dispatched"]
+                or self._worker_is_active(request_id)
+            ):
+                return request
+            if active.active_sha == request["target_sha"]:
+                if active.activation_request_id != request_id:
+                    return request
+            else:
+                try:
+                    self._check_historical_resume(request_id, request, active)
+                except (DeploymentError, OSError):
+                    return request
+        elif not safe_finalization_recovery or self._worker_is_active(request_id):
             return request
         rollback = request["operation"] == "rollback"
         try:
@@ -2296,16 +2356,15 @@ class DeploymentController:
             )
         return payload
 
-    def _write_receipt(
-        self,
+    @staticmethod
+    def _receipt_payload(
         request: dict[str, Any],
         active: ActiveRecord,
         candidate: dict[str, Any],
         evidence: dict[str, Any],
-    ) -> tuple[Path, str]:
-        receipt_path = self.config.receipts_dir / f"{request['request_id']}.json"
+    ) -> dict[str, Any]:
         rollback = request["operation"] == "rollback"
-        receipt = {
+        return {
             "schema_version": 1,
             "kind": "production-rollback" if rollback else "production-activation",
             "request_id": request["request_id"],
@@ -2336,6 +2395,13 @@ class DeploymentController:
             "rollback_to_sha": request["target_sha"] if rollback else None,
             "outcome": "rolled-back" if rollback else "active",
         }
+
+    def _write_receipt(
+        self, request: dict[str, Any], active: ActiveRecord,
+        candidate: dict[str, Any], evidence: dict[str, Any],
+    ) -> tuple[Path, str]:
+        receipt_path = self.config.receipts_dir / f"{request['request_id']}.json"
+        receipt = self._receipt_payload(request, active, candidate, evidence)
         if receipt_path.exists():
             if receipt_path.is_symlink() or not receipt_path.is_file():
                 raise DeploymentError("Deployment receipt path is unsafe.")
@@ -2344,6 +2410,71 @@ class DeploymentController:
         else:
             atomic_write_json(receipt_path, receipt)
         return receipt_path, sha256_file(receipt_path)
+
+    @staticmethod
+    def _prospective_active(
+        request: dict[str, Any], active: ActiveRecord,
+        candidate: dict[str, Any], evidence: dict[str, Any],
+    ) -> ActiveRecord:
+        return ActiveRecord(
+            schema_version=1,
+            active_sha=request["target_sha"],
+            active_release_directory=candidate["release_directory"],
+            manifest_sha256=candidate["manifest_sha256"],
+            activation_request_id=request["request_id"],
+            activation_workflow={
+                "run_id": request["workflow_run_id"],
+                "run_attempt": request["workflow_run_attempt"],
+            },
+            activated_at=evidence["completed_at"],
+            database_revision=evidence["database_revision_after"],
+            previous_active_sha=active.active_sha,
+            receipt_reference=None,
+            receipt_sha256=None,
+        )
+
+    def _check_historical_completion(
+        self, request: dict[str, Any], active: ActiveRecord,
+        candidate: dict[str, Any], evidence: dict[str, Any],
+    ) -> ActiveRecord:
+        # Check the very same gates before dispatch and again while the
+        # recovery worker owns the mutation lock. A stale marker grants nothing.
+        rid = request["request_id"]
+        failure = self._engine_failure_evidence_path(rid)
+        receipt = self.config.receipts_dir / f"{rid}.json"
+        if (
+            request["state"] != "ROLLING_BACK" or not request["worker_dispatched"]
+            or request["phase"] not in {"rollback-engine", "finalization-retry-required"}
+            or (request["phase"] == "rollback-engine" and request["failure"] is not None)
+            or (
+                request["phase"] == "finalization-retry-required"
+                and (request["failure"] or {}).get("code") != "finalization-failed"
+            )
+            or request["receipt_reference"] is not None
+            or failure.exists() or failure.is_symlink() or receipt.is_symlink()
+        ):
+            raise DeploymentError("Historical finalization state is ambiguous.")
+        # All three timestamps have already passed timezone-aware validation.
+        created = datetime.fromisoformat(request["created_at"].replace("Z", "+00:00"))
+        started = datetime.fromisoformat(evidence["started_at"].replace("Z", "+00:00"))
+        completed = datetime.fromisoformat(evidence["completed_at"].replace("Z", "+00:00"))
+        if not created <= started <= completed:
+            raise DeploymentError("Historical engine chronology disagrees.")
+        if receipt.exists():
+            expected = self._receipt_payload(request, active, candidate, evidence)
+            if not receipt.is_file() or sha256_file(receipt) != hashlib.sha256(
+                _canonical_json(expected)
+            ).hexdigest():
+                raise DeploymentError("Historical finalization receipt disagrees.")
+        target = self._prospective_active(request, active, candidate, evidence)
+        if _live_database_revision(docker=self.config.docker) != target.database_revision:
+            raise DeploymentError("Historical finalization database drift.")
+        runtime = self._verify_runtime(target)
+        if any(item.get("restart_count") != 0 for item in runtime.values()):
+            raise DeploymentError("Historical rollback runtime restarted.")
+        self._verify_current_health()
+        self._require_no_newer_request(request)
+        return target
 
     def worker(self, request_id: str) -> dict[str, Any]:
         return self._run_worker(request_id, rollback=False)
@@ -2437,29 +2568,12 @@ class DeploymentController:
                     evidence, candidate, active, rollback=rollback
                 )
                 finalization_started = True
-                new_active = ActiveRecord(
-                    schema_version=1,
-                    active_sha=request["target_sha"],
-                    active_release_directory=candidate["release_directory"],
-                    manifest_sha256=candidate["manifest_sha256"],
-                    activation_request_id=request_id,
-                    activation_workflow={
-                        "run_id": request["workflow_run_id"],
-                        "run_attempt": request["workflow_run_attempt"],
-                    },
-                    activated_at=evidence["completed_at"],
-                    database_revision=evidence["database_revision_after"],
-                    previous_active_sha=active.active_sha,
-                    receipt_reference=None,
-                    receipt_sha256=None,
-                )
                 if historical_retry:
-                    if _live_database_revision(docker=self.config.docker) != new_active.database_revision:
-                        raise DeploymentError("Historical finalization database drift.")
-                    runtime = self._verify_runtime(new_active)
-                    if any(item.get("restart_count") != 0 for item in runtime.values()):
-                        raise DeploymentError("Historical rollback runtime restarted.")
-                    self._verify_current_health()
+                    new_active = self._check_historical_completion(
+                        request, active, candidate, evidence
+                    )
+                else:
+                    new_active = self._prospective_active(request, active, candidate, evidence)
                 receipt_path, receipt_digest = self._write_receipt(
                     request, active, candidate, evidence
                 )
@@ -2473,6 +2587,20 @@ class DeploymentController:
                 else:
                     self.store.finalize_active(request_id, new_active)
                 return self.store.load_request(request_id)
+            except OSError as error:
+                if not historical or not finalization_started:
+                    raise
+                message = "Historical finalization storage failure."
+                try:
+                    self.store.mark_recoverable(
+                        request_id, phase="finalization-retry-required",
+                        code="finalization-failed", message=message,
+                    )
+                except (DeploymentError, OSError):
+                    # Even this write can fail. Resume can inspect an unmarked,
+                    # fully evidenced engine completion after storage recovers.
+                    pass
+                raise DeploymentError(message) from error
             except DeploymentError as error:
                 current = self.store.load_request(request_id)
                 if (

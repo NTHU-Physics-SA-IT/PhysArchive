@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import importlib.util
 import json
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import time
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -192,7 +194,8 @@ def _candidate(
 
 
 def _fake_engine_success(
-    control, controller, request, candidate, *, database_revision="c3f8a1d6e9b2"
+    control, controller, request, candidate, *, database_revision="c3f8a1d6e9b2",
+    started_at="2026-09-01T01:00:00Z", completed_at="2026-09-01T01:15:00Z",
 ) -> None:
     backup_root = controller.config.backup_root
     backup_root.mkdir(parents=True, exist_ok=True)
@@ -204,8 +207,8 @@ def _fake_engine_success(
     evidence = {
         "schema_version": 1,
         "target_sha": request["target_sha"],
-        "started_at": "2026-09-01T01:00:00Z",
-        "completed_at": "2026-09-01T01:15:00Z",
+        "started_at": started_at,
+        "completed_at": completed_at,
         "database_revision_before": database_revision,
         "database_revision_after": database_revision,
         "postgres_backup_metadata": str(postgres_metadata),
@@ -1778,18 +1781,25 @@ def _historical(control, config, monkeypatch, *, older=False):
     )
     controller.preflight = lambda sha, req: control.verify_candidate(config, sha, req)
     controller._invoke_engine = lambda payload, candidate: _fake_engine_success(
-        control, controller, payload, candidate
+        control, controller, payload, candidate,
+        started_at=payload["created_at"], completed_at=control.utc_now(),
     )
-    for op in (retained, _request(control)):
-        _candidate(control, config, op, preparation=op.source_ci_run_id)
-        controller.start(op)
-        assert controller.worker(op.request_id)["state"] == "ACTIVE"
+    # Prior activations must predate this request even with a seconds-only clock.
+    with monkeypatch.context() as history:
+        history.setattr(control, "utc_now", lambda: "2020-12-31T00:00:00Z")
+        for op in (retained, _request(control)):
+            _candidate(control, config, op, preparation=op.source_ci_run_id)
+            controller.start(op)
+            assert controller.worker(op.request_id)["state"] == "ACTIVE"
     ledger = store.load_active()
     receipt = config.receipts_dir / f"{retained.request_id}.json"
     candidate = json.loads(
         (config.releases_root / target / "candidate-receipt.json").read_bytes()
     )
     now = int(time.time())
+    monkeypatch.setattr(
+        control, "utc_now", lambda: datetime.fromtimestamp(int(time.time()), UTC).isoformat()
+    )
     statement = {
         "schema_version": 1, "scope": "production-historical-rollback-v1",
         "repository": "NTHU-Physics-SA-IT/PhysArchive", "main_sha": "c" * 40,
@@ -2022,15 +2032,24 @@ def test_historical_finalization_retry_does_not_authorize_new_engine(
         assert not (config.receipts_dir / (req.request_id + ".json")).exists()
     else:
         assert c.rollback_worker(req.request_id)["state"] == "ROLLED_BACK"
-        assert observed == [prior.active_sha, req.target_sha]
+        # Check the target before dispatch and again under the worker lock.
+        assert observed == [prior.active_sha, req.target_sha, req.target_sha]
         assert c.store.load_active().active_sha == req.target_sha
 
 
 def test_historical_resume_dispatch_failure_cannot_rewrite_request(control, config, monkeypatch):
     c, req, _, _ = _historical(control, config, monkeypatch)
     c.historical_start(req)
-    c.store.transition(req.request_id, "ROLLING_BACK", phase="finalization-retry-required")
+    # An invented phase without a completed engine must not dispatch at all.
+    def interrupted(*args):
+        raise control.DeploymentError("interrupted receipt")
+
+    with monkeypatch.context() as failure:
+        failure.setattr(c, "_write_receipt", interrupted)
+        with pytest.raises(control.DeploymentError, match="interrupted receipt"):
+            c.rollback_worker(req.request_id)
     state = c.store.load_request(req.request_id)
+    assert state["phase"] == "finalization-retry-required"
     c._worker_is_active = lambda _: False
 
     def failed_dispatch(*args, **kwargs):
@@ -2082,3 +2101,224 @@ def test_historical_reload_live_authority_after_slow_queries(control, config, mo
     with pytest.raises(control.DeploymentError, match="checkpoint unavailable"):
         c.rollback_worker(req.request_id)
     assert c.store.load_active() == ledger
+
+
+def _historical_io_failure(control, config, monkeypatch, location, *, persistent):
+    c, req, live, statement = _historical(control, config, monkeypatch)
+    rid = req.request_id
+    c.historical_start(req)
+    old = c.store.load_active()
+    receipt = config.receipts_dir / f"{rid}.json"
+    fail_at = {"receipt": receipt, "ledger": config.active_ledger,
+               "views": config.active_env, "request": c.store._request_path(rid)}[location]
+    replace_file = os.replace
+    failures = []
+
+    def no_space(src, dst):
+        if (Path(dst) == fail_at and (
+            location != "request" or json.loads(Path(src).read_bytes())["state"] == "ROLLED_BACK"
+        )) or (persistent and failures):
+            failures.append(dst)
+            raise OSError(errno.ENOSPC, "synthetic storage failure")
+        return replace_file(src, dst)
+
+    with monkeypatch.context() as storage:
+        storage.setattr(os, "replace", no_space)
+        with pytest.raises(control.DeploymentError, match="Historical finalization storage failure"):
+            c.rollback_worker(rid)
+    assert failures and failures[0] == fail_at
+    assert len(failures) == (2 if persistent else 1)
+    assert c.store.load_request(rid)["phase"] == (
+        "rollback-engine" if persistent else "finalization-retry-required"
+    )
+    assert c._engine_evidence_path(rid).is_file()
+    live.unlink()
+    monkeypatch.setattr(control.time, "time", lambda: statement["expires_at"] + 1)
+    c._invoke_engine = lambda *a: pytest.fail("retry must never cut over again")
+    c._worker_is_active = lambda _: False
+    calls = []
+    c.dispatch_worker = lambda key, *, rollback: calls.append((key, rollback))
+    return c, req, old, calls
+
+
+@pytest.mark.parametrize("location", ["receipt", "ledger", "views", "request"])
+@pytest.mark.parametrize("persistent", [False, True])
+def test_historical_io_recovery_via_resume(control, config, monkeypatch, location, persistent):
+    c, req, old, calls = _historical_io_failure(
+        control, config, monkeypatch, location, persistent=persistent
+    )
+    rid = req.request_id
+    if location in ("receipt", "ledger"):
+        assert c.store.load_active() == old
+    c.resume(rid)
+    assert calls == [(rid, True)]
+    assert c.rollback_worker(rid)["state"] == "ROLLED_BACK"
+    after = c.store.load_active()
+    assert after.active_sha == req.target_sha and after.previous_active_sha == old.active_sha
+    c.store.verify_active_views(after)
+    assert c.resume(rid)["receipt_sha256"] == after.receipt_sha256
+    assert calls == [(rid, True)]
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+@pytest.mark.parametrize("fault", [
+    "missing", "corrupt", "failure", "checkpoint", "newer", "busy", "runtime", "db",
+    "operation", "state", "phase", "undispatched", "receipt", "health", "backup", "cause",
+])
+def test_historical_io_recovery_needs_complete_proof(
+    control, config, monkeypatch, fault, persistent
+):
+    c, req, old, calls = _historical_io_failure(
+        control, config, monkeypatch, "receipt", persistent=persistent
+    )
+    rid = req.request_id
+    evidence = c._engine_evidence_path(rid)
+    receipt = config.receipts_dir / f"{rid}.json"
+    if fault == "missing":
+        evidence.unlink()
+    elif fault == "corrupt":
+        evidence.write_bytes(b"{}")
+    elif fault == "failure":
+        c._engine_failure_evidence_path(rid).write_bytes(b"{}")
+    elif fault == "checkpoint":
+        c._historical_copy(req).unlink()
+    elif fault == "newer":
+        c.store.prepare_request(_request(control, request_id="activation-newer"),
+                                previous_active_sha=old.active_sha)
+    elif fault == "busy":
+        c._worker_is_active = lambda _: True
+    elif fault == "runtime":
+        c._verify_runtime = lambda _: {"backend": {"restart_count": 1}}
+    elif fault == "db":
+        monkeypatch.setattr(control, "_live_database_revision", lambda **kw: "a" * 12)
+    elif fault == "receipt":
+        receipt.write_bytes(b"{}")
+    elif fault == "health":
+        def down():
+            raise control.DeploymentError("health unavailable")
+        c._verify_current_health = down
+    elif fault == "backup":
+        Path(json.loads(evidence.read_bytes())["postgres_backup_metadata"]).unlink()
+    else:
+        row = c.store.load_request(rid)
+        row.update({
+            "operation": {"operation": "activate"},
+            "state": {"state": "PREPARED"},
+            "phase": {"phase": "engine"},
+            "undispatched": {"worker_dispatched": False},
+            "cause": {"failure": {"code": "rollback-failed", "message": "not a retry"}},
+        }[fault])
+        control.atomic_write_json(c.store._request_path(rid), row)
+    before = c.store.load_request(rid)
+    assert c.resume(rid) == before
+    assert not calls and c.store.load_request(rid) == before
+    assert c.store.load_active() == old
+    if fault == "receipt":
+        assert receipt.read_bytes() == b"{}"
+    else:
+        assert not receipt.exists()
+
+
+def test_historical_io_rechecks_newer_request_after_dispatch(control, config, monkeypatch):
+    c, req, old, calls = _historical_io_failure(
+        control, config, monkeypatch, "receipt", persistent=True
+    )
+    c.resume(req.request_id)
+    assert calls == [(req.request_id, True)]
+    c.store.prepare_request(_request(control, request_id="activation-newer"),
+                            previous_active_sha=old.active_sha)
+    with pytest.raises(control.DeploymentError, match="newer production"):
+        c.rollback_worker(req.request_id)
+    assert c.store.load_active() == old
+    assert not (config.receipts_dir / f"{req.request_id}.json").exists()
+
+
+def test_historical_resume_rejects_unstarted_worker(control, config, monkeypatch):
+    c, req, _, _ = _historical(control, config, monkeypatch)
+    before = c.historical_start(req)
+    c.dispatch_worker = lambda *a, **kw: pytest.fail("unexpected worker")
+    c._worker_is_active = lambda _: False
+    assert c.resume(req.request_id) == before
+    c.store.transition(req.request_id, "ROLLING_BACK", phase="finalization-retry-required")
+    assert c.resume(req.request_id)["state"] == "ROLLING_BACK"
+
+
+@pytest.mark.parametrize("location", ["receipt", "request"])
+@pytest.mark.parametrize("load,active,code,allowed", [
+    ("not-found", "inactive", 0, True),
+    ("not-found", "inactive", 4, False),
+    ("loaded", "activating", 0, False),
+    ("loaded", "active", 0, False),
+    ("loaded", "deactivating", 0, False),
+    ("loaded", "inactive", 0, False),
+    ("loaded", "failed", 0, False),
+    ("not-found", "activating", 0, False),
+    ("unknown", "inactive", 0, False),
+    ("not-found", "inactive\nActiveState=active", 0, False),
+    ("not-found", "inactive", "timeout", False),
+])
+def test_historical_resume_requires_collected_unit(
+    control, config, monkeypatch, location, load, active, code, allowed
+):
+    c, req, _, calls = _historical_io_failure(
+        control, config, monkeypatch, location, persistent=True
+    )
+    del c._worker_is_active  # exercise the actual command contract, using fake responses
+    inspect_image = control.subprocess.run
+    seen = []
+
+    def systemctl(command, **kwargs):
+        if command[0] == "docker":
+            return inspect_image(command, **kwargs)
+        assert command[0] == config.systemctl
+        assert command[-1] == f"pastexam-deployment-{req.request_id}.service"
+        seen.append(command[1])
+        if command[1] == "is-active":
+            return subprocess.CompletedProcess(command, 3, "", "")
+        assert command[1] == "show"
+        assert "--property=LoadState" in command and "--property=ActiveState" in command
+        if code == "timeout":
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        body = f"ActiveState={active}\nLoadState={load}\n"
+        return subprocess.CompletedProcess(command, code, body, "")
+
+    monkeypatch.setattr(control.subprocess, "run", systemctl)
+    c.resume(req.request_id)
+    assert calls == ([(req.request_id, True)] if allowed else [])
+    assert seen and set(seen) == {"show"}
+
+
+@pytest.mark.parametrize("rid", ["activation-100", "rollback-100"])
+def test_ordinary_worker_probe_is_unchanged(control, config, monkeypatch, rid):
+    def inactive(command, **kwargs):
+        assert command == [
+            config.systemctl, "is-active", "--quiet", f"pastexam-deployment-{rid}.service"
+        ]
+        return subprocess.CompletedProcess(command, 3, "", "")
+
+    monkeypatch.setattr(control.subprocess, "run", inactive)
+    assert not control.DeploymentController(config)._worker_is_active(rid)
+
+
+@pytest.mark.parametrize("start,end,allowed", [(-1, 1, False), (2, 1, False), (0, 0, True)])
+def test_historical_resume_requires_ordered_completion(
+    control, config, monkeypatch, start, end, allowed
+):
+    c, req, old, calls = _historical_io_failure(
+        control, config, monkeypatch, "receipt", persistent=True
+    )
+    created = datetime.fromisoformat(c.store.load_request(req.request_id)["created_at"])
+    evidence = c._engine_evidence_path(req.request_id)
+    row = json.loads(evidence.read_bytes())
+    row["started_at"] = (created + timedelta(seconds=start)).isoformat()
+    row["completed_at"] = (created + timedelta(seconds=end)).isoformat()
+    control.atomic_write_json(evidence, row)
+    c.resume(req.request_id)
+    assert calls == ([(req.request_id, True)] if allowed else [])
+    if allowed:
+        # A later change between the resume poll and the worker must also be rejected.
+        row["completed_at"] = (created - timedelta(seconds=1)).isoformat()
+        control.atomic_write_json(evidence, row)
+        with pytest.raises(control.DeploymentError, match="chronology"):
+            c.rollback_worker(req.request_id)
+    assert c.store.load_active() == old
