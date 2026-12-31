@@ -2,7 +2,7 @@
 import base64
 import hashlib
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 import subprocess
 import sys
@@ -19,7 +19,9 @@ finally:
 IDENTITY = Identity("a"*40, 123, 2)
 ACCOUNT = "123456789012"
 BUCKET = f"physarchive-evidence-{ACCOUNT}-ap-east-2"
-OWNER = f"arn:aws:iam::{ACCOUNT}:role/PhysArchiveEvidence"
+OWNER = f"arn:aws:iam::{ACCOUNT}:role/PhysArchiveProdEvidence"
+TEST_OWNER = f"arn:aws:iam::{ACCOUNT}:role/PhysArchiveEvidence"
+TEST_BUCKET = f"physarchive-evidence-test-{ACCOUNT}-ap-east-2"
 DATA = b"test object"
 PIN = digest(DATA)
 CHECKSUM = base64.b64encode(hashlib.sha256(DATA).digest()).decode()
@@ -36,15 +38,20 @@ def fixed_clock(monkeypatch):
     monkeypatch.setattr(s3, "datetime", Clock)
 
 
+def set_destination(monkeypatch, bucket, owner):
+    monkeypatch.setenv("PHYSARCHIVE_EVIDENCE_BUCKET", bucket)
+    monkeypatch.setenv("PHYSARCHIVE_EVIDENCE_SOURCE_ROLE_ARN", owner+"SourceWriter")
+    monkeypatch.setenv("PHYSARCHIVE_EVIDENCE_ROLE_ARN", owner+"Writer")
+    monkeypatch.setenv("PHYSARCHIVE_EVIDENCE_VERIFIER_ROLE_ARN", owner+"Verifier")
+
+
 @pytest.fixture()
 def env(monkeypatch):
+    set_destination(monkeypatch, BUCKET, OWNER)
     for name, value in {
         "GITHUB_REPOSITORY": "NTHU-Physics-SA-IT/PhysArchive",
         "GITHUB_REPOSITORY_ID": "1271339534", "GITHUB_REF": "refs/heads/main",
         "GITHUB_REF_PROTECTED": "true", "GITHUB_EVENT_NAME": "workflow_run",
-        "PHYSARCHIVE_EVIDENCE_BUCKET": BUCKET, "PHYSARCHIVE_EVIDENCE_ROLE_ARN": OWNER+"Writer",
-        "PHYSARCHIVE_EVIDENCE_SOURCE_ROLE_ARN": OWNER+"SourceWriter",
-        "PHYSARCHIVE_EVIDENCE_VERIFIER_ROLE_ARN": OWNER+"Verifier",
         "AWS_PROFILE": "must-not-leak", "GITHUB_TOKEN": "must-not-leak",
         **{f"{prefix}_{name}": prefix for prefix in ("WRITER", "READER")
            for name in ("ACCESS_KEY_ID", "SECRET_ACCESS_KEY", "SESSION_TOKEN")},
@@ -112,6 +119,21 @@ def test_context_requires_main_and_all_roles(env, monkeypatch, name, value):
         s3.destination()
 
 
+@pytest.mark.parametrize("bucket,owner,other", [
+    (TEST_BUCKET, TEST_OWNER, OWNER), (BUCKET, OWNER, TEST_OWNER),
+])
+@pytest.mark.parametrize("mixed", range(1, 8))
+def test_every_cross_tier_role_combination_is_rejected(env, monkeypatch, bucket, owner, other, mixed):
+    set_destination(monkeypatch, bucket, owner)
+    assert s3.destination() == (bucket, ACCOUNT)
+    for mask, prefix, role in [(1, "SOURCE_", "SourceWriter"), (2, "", "Writer"),
+                               (4, "VERIFIER_", "Verifier")]:
+        if mixed & mask:
+            monkeypatch.setenv(f"PHYSARCHIVE_EVIDENCE_{prefix}ROLE_ARN", other+role)
+    with pytest.raises(EvidenceError):
+        s3.destination()
+
+
 @pytest.mark.parametrize("event", ["workflow_run", "push"])
 def test_missing_ref_protection_never_opens_destination(env, monkeypatch, event):
     monkeypatch.setenv("GITHUB_EVENT_NAME", event)
@@ -132,6 +154,30 @@ def test_object_lock_tolerates_only_whole_second_rounding(test, mode, day):
     headers.update(ObjectLockRetainUntilDate=day+"T01:02:01.999Z")
     with pytest.raises(EvidenceError):
         s3._locked(headers, PIN, 1024, test)
+
+
+@pytest.mark.parametrize("created,anniversary", [
+    ("2027-01-01T00:00:00Z", "2029-01-01T00:00:00Z"),
+    ("2026-03-01T00:00:00Z", "2028-03-01T00:00:00Z"),
+    ("2028-02-29T12:30:00Z", "2030-03-01T12:30:00Z"),
+    ("2028-03-01T00:30:00+08:00", "2030-03-01T16:30:00Z"),
+])
+def test_production_requires_two_calendar_years_across_leap_day(created, anniversary):
+    headers = SimulatedS3().headers
+    headers.update(LastModified=created, ObjectLockRetainUntilDate=anniversary)
+    assert s3._locked(headers, PIN, 1024, False) == "abc"
+    short = datetime.fromisoformat(created) + timedelta(days=730)
+    headers.update(ObjectLockRetainUntilDate=short.isoformat())
+    with pytest.raises(EvidenceError):
+        s3._locked(headers, PIN, 1024, False)
+
+
+@pytest.mark.parametrize("created", ["2026-01-01", "9999-12-31T01:02:03Z", None])
+def test_bad_creation_time_is_rejected(created):
+    headers = SimulatedS3().headers
+    headers.update(LastModified=created)
+    with pytest.raises(EvidenceError):
+        s3._locked(headers, PIN, 1024, False)
 
 
 @pytest.mark.parametrize("test,mode,deadline", [
@@ -195,9 +241,8 @@ def test_changed_local_bytes_never_uploaded(transport):
 
 @pytest.mark.parametrize("days,success", [(7, True), (6, False)])
 def test_test_only_namespace_uses_seven_days_governance(env, tmp_path, monkeypatch, days, success):
-    bucket = f"physarchive-evidence-test-{ACCOUNT}-ap-east-2"
-    monkeypatch.setattr(sys.modules[__name__], "BUCKET", bucket)
-    monkeypatch.setenv("PHYSARCHIVE_EVIDENCE_BUCKET", bucket)
+    monkeypatch.setattr(sys.modules[__name__], "BUCKET", TEST_BUCKET)
+    set_destination(monkeypatch, TEST_BUCKET, TEST_OWNER)
     remote = SimulatedS3()
     remote.headers.update(ObjectLockMode="GOVERNANCE",
                           ObjectLockRetainUntilDate=f"2026-01-0{days+1}T01:02:03+00:00")

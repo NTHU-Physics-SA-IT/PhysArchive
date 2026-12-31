@@ -37,13 +37,14 @@ def destination() -> tuple[str, str]:
             and env.get("GITHUB_EVENT_NAME") in ("workflow_run", "push"),
             "Expected the protected main repository.")
     bucket = env.get("PHYSARCHIVE_EVIDENCE_BUCKET", "")
-    match = re.fullmatch(r"physarchive-evidence-(?:test-)?([0-9]{12})-ap-east-2", bucket)
+    match = re.fullmatch(r"physarchive-evidence-(test-)?([0-9]{12})-ap-east-2", bucket)
     if not match:
         raise EvidenceError("Invalid evidence bucket.")
-    account = match[1]
+    account = match[2]
+    role_prefix = "PhysArchiveEvidence" if match[1] else "PhysArchiveProdEvidence"
     for key, role in [("SOURCE_", "SourceWriter"), ("", "Writer"), ("VERIFIER_", "Verifier")]:
         require(env.get(f"PHYSARCHIVE_EVIDENCE_{key}ROLE_ARN") ==
-                f"arn:aws:iam::{account}:role/PhysArchiveEvidence{role}",
+                f"arn:aws:iam::{account}:role/{role_prefix}{role}",
                 "Missing or inconsistent evidence roles.")
     return bucket, account
 
@@ -75,18 +76,34 @@ def _version(result: dict, pin: str) -> str:
     return version
 
 
+def _minimum_retention(created: datetime, test: bool) -> datetime:
+    # Evaluate the anniversary in UTC. A fixed 730 days can be a day short.
+    created = created.astimezone(timezone.utc)
+    if test:
+        return created + timedelta(days=7)
+    if (created.month, created.day) == (2, 29):
+        # There is no Feb 29 two years later. Fail closed until March 1.
+        created += timedelta(days=1)
+    return created.replace(year=created.year + 2)
+
+
 def _locked(result: dict, pin: str, limit: int, test: bool) -> str:
     version = _version(result, pin)
-    created = datetime.fromisoformat(result["LastModified"])
-    deadline = datetime.fromisoformat(result["ObjectLockRetainUntilDate"])
+    try:
+        created = datetime.fromisoformat(result["LastModified"])
+        deadline = datetime.fromisoformat(result["ObjectLockRetainUntilDate"])
+        if created.tzinfo is None or deadline.tzinfo is None:
+            raise ValueError
+        minimum = _minimum_retention(created, test)
+    except (KeyError, ValueError, TypeError, OverflowError) as exc:
+        raise EvidenceError("Invalid S3 retention timestamps.") from exc
     size = result.get("ContentLength")
     require(type(size) is int and 0 < size <= limit
             and result.get("ObjectLockMode") == ("GOVERNANCE" if test else "COMPLIANCE")
-            and created.tzinfo is not None and deadline.tzinfo is not None
             and deadline > datetime.now(timezone.utc)
             # LastModified is HTTP-date (whole seconds), while retention
             # can have sub-second precision. Allow only transport rounding.
-            and deadline - created >= timedelta(days=7 if test else 730, seconds=-1),
+            and deadline >= minimum - timedelta(seconds=1),
             "S3 size or minimum retention not confirmed.")
     return version
 

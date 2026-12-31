@@ -151,6 +151,7 @@ jobs:
             ../scripts/tests/test_candidate_evidence_workflows.py \
             ../scripts/tests/test_deployment_evidence.py \
             ../scripts/tests/test_deployment_git_snapshot.py \
+            ../scripts/tests/test_deployment_review.py \
             ../scripts/tests/test_deployment_s3.py \
             ../scripts/tests/test_deployment_run_evidence.py \
             ../scripts/tests/test_deployment_vault.py \
@@ -171,6 +172,9 @@ jobs:
             ../scripts/tests/test_production_framework_maintenance.py \
             ../scripts/tests/test_production_env_key_validation.py \
             ../scripts/tests/test_release_workflow_contract.py \
+            ../scripts/tests/test_review_cli.py \
+            ../scripts/tests/test_review_signatures.py \
+            ../scripts/tests/test_rollback_evidence.py \
             --confcutdir=../scripts/tests
 
       - name: Run exact-version MinIO least-privilege contract
