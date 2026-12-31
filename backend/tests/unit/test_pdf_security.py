@@ -1,11 +1,14 @@
 import asyncio
+import gc
 import io
 import logging
 import os
 import stat
 import sys
+import weakref
 import zlib
 from pathlib import Path
+from types import SimpleNamespace
 
 import pikepdf
 import pytest
@@ -358,6 +361,36 @@ def test_unsafe_or_malformed_automatic_navigation_remains_fatal(
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
 def test_nonfinite_pdf_numbers_are_not_safe(value: float) -> None:
     assert not pdf_security._is_finite_pdf_number(value)
+
+
+def test_direct_container_identities_live_only_during_traversal() -> None:
+    refs = []
+    alive = []
+
+    class Direct(dict):
+        objgen = (0, 0)
+
+        def items(self):
+            gc.collect()
+            alive.append(sum(ref() is not None for ref in refs))
+            return super().items()
+
+    class Parent(list):
+        objgen = (1, 0)
+
+        def __iter__(self):
+            # Create both siblings together without keeping them on the parent.
+            children = (Direct(), Direct())
+            refs.extend(weakref.ref(child) for child in children)
+            return iter(children)
+
+    root = Parent()
+    graph = SimpleNamespace(Root=root, objects=[root], pages=[])
+    kinds = SimpleNamespace(Array=Parent, Dictionary=Direct, Stream=bytes)
+    assert pdf_security._find_forbidden_features(graph, kinds) == set()
+    assert alive == [2, 2]
+    gc.collect()
+    assert all(ref() is None for ref in refs)
 
 
 @pytest.mark.parametrize(
