@@ -355,9 +355,10 @@ verifier code. Current production policy still governs any live operation.
 
 Keep reconstructions in a distinct review-only collection. Record gaps and
 original capture identities permanently. Never silently substitute a
-reconstruction for an absent or invalid original. Any future exception would
-require separate protected review and explicit approval of the exact proof
-and retained target. The manual protected rollback workflow would still need
+reconstruction for an absent or invalid original. The disabled
+[historical exception](runbooks/historical-rollback.md) requires separate
+protected review and explicit approval of the exact proof and retained target.
+The manual protected rollback workflow still needs
 fresh actor authorization against current `main`, a live canonical previous
 release, matching host evidence and images, and an unchanged database
 revision. An old ledger snapshot cannot select the target.

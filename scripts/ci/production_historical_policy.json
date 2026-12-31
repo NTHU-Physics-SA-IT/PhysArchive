@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "scope": "production-historical-rollback-v1",
+  "repository": "NTHU-Physics-SA-IT/PhysArchive",
+  "enabled": false,
+  "operator": null
+}

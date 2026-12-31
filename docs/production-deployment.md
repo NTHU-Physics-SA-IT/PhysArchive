@@ -522,6 +522,14 @@ Environment boundary, while its rollback target remains the independently
 validated canonical retained previous release. The current-main authority SHA
 must not be replaced by the rollback target SHA for this actor check.
 
+The default `github-original` route requires both original Actions artifacts.
+The separately selected [historical exception](runbooks/historical-rollback.md)
+is disabled in the shipped policy. It requires a separately installed
+controller, one authorized operator's dedicated signature and a matching
+root-controlled host checkpoint. The new controller reserves the two
+captured targets for this route. No failed download selects it. All other
+targets continue to require originals. A rerun cannot start a new rollback.
+
 `PRODUCTION_DEPLOY_ENABLED=false` remains the repository governance setting;
 it does not expose or authorize the host controller. Actual authority is the
 protected Environment plus the forced-command, digest-bound host entrypoint.

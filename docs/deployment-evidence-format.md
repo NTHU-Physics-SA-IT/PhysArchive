@@ -315,6 +315,9 @@ limited to the previous release at capture. It cannot authorize an
 operation, supply an original proof, select a live release, or predict
 the predecessor after another activation. A production exception needs
 separate protected review, explicit authorization and fresh host checks.
+The [historical rollback procedure](runbooks/historical-rollback.md) defines
+the separate release facts, operator signature and root checkpoint. A
+successful offline check cannot be converted to that signature.
 
 ## Proposed subsequent receipts
 

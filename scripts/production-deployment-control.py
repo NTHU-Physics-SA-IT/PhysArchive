@@ -9,9 +9,11 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import asdict, dataclass
@@ -79,6 +81,14 @@ FROM alembic_version;
 ROLLBACK;
 """
 NGINX_DIGEST = "sha256:029d4461bd98f124e531380505ceea2072418fdf28752aa73b7b273ba3048903"
+# The host controller is installed standalone. These captured identities only
+# restrict the exception; they never replace fresh GitHub and operator review.
+# target -> (source CI run on attempt 1, activation run, activation attempt)
+HISTORICAL_TARGETS = {
+    "a67eccf55dd3b9fec5392972334d94312fd835f3": (35482683696, 37095395635, 1),
+    "30b37e2ca2efd11e662c122b9c0cc888f5590596": (35446646324, 35450514899, 2),
+}
+HISTORICAL_REQUEST = re.compile(r"history-[0-9a-f]{64}")
 CANDIDATE_RECEIPT_KEYS = frozenset(
     {
         "schema_version",
@@ -230,12 +240,15 @@ def atomic_write_bytes(path: Path, content: bytes, *, mode: int = 0o600) -> None
             temporary.unlink(missing_ok=True)
 
 
-def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    encoded = (
+def _canonical_json(payload: dict[str, Any]) -> bytes:
+    return (
         json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
         + "\n"
     ).encode("utf-8")
-    atomic_write_bytes(path, encoded)
+
+
+def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    atomic_write_bytes(path, _canonical_json(payload))
 
 
 def read_env_file(path: Path) -> dict[str, str]:
@@ -1005,6 +1018,147 @@ class MutationLock(AbstractContextManager["MutationLock"]):
         self.release()
 
 
+def _historical_identity(request: RequestContract) -> tuple[int, int]:
+    request.validate()
+    expected = HISTORICAL_TARGETS.get(request.target_sha)
+    if (
+        request.operation != "rollback"
+        or not HISTORICAL_REQUEST.fullmatch(request.request_id)
+        or not expected
+        or request.source_ci_run_id != expected[0]
+        or request.source_ci_run_attempt != 1
+        or request.workflow_run_attempt != 1
+    ):
+        raise DeploymentError("Invalid historical rollback identity.")
+    return expected[1], expected[2]
+
+
+def _read_checkpoint(config: DeploymentConfig, path: Path, request_id: str) -> bytes:
+    """Read a private operator file or its consumed copy without following links."""
+    owner = 0 if config.runtime_verification else os.geteuid()
+    try:
+        parent = path.parent.stat()
+        if (
+            path.parent.resolve(strict=True) != path.parent
+            or parent.st_uid != owner
+            or stat.S_IMODE(parent.st_mode) != 0o700
+        ):
+            raise DeploymentError("Unsafe historical checkpoint directory.")
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(path, flags), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != owner
+                or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_nlink != 1
+                or not 0 < info.st_size <= 16384
+            ):
+                raise DeploymentError("Unsafe historical checkpoint.")
+            raw = stream.read(16385)
+            if (
+                len(raw) != info.st_size
+                or not os.path.samestat(path.lstat(), info)
+                or os.fstat(stream.fileno()).st_ctime_ns != info.st_ctime_ns
+                or request_id != "history-" + hashlib.sha256(raw).hexdigest()
+            ):
+                raise DeploymentError("Historical checkpoint mismatch.")
+            return raw
+    except OSError as error:
+        raise DeploymentError("Historical checkpoint unavailable.") from error
+
+
+def _consume_checkpoint(path: Path, raw: bytes) -> None:
+    # A partial write also consumes the identity. Never replace a spent permit.
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(fd)
+        _fsync_directory(path.parent)
+    except OSError as error:
+        raise DeploymentError("Cannot reserve historical request.") from error
+
+
+def _check_historical_time(statement: dict[str, Any]) -> None:
+    if not statement["issued_at"] <= time.time() < statement["expires_at"]:
+        raise DeploymentError("Historical authorization is not current.")
+
+
+def _historical_statement(
+    raw: bytes, request: RequestContract, active: ActiveRecord, candidate: dict[str, Any]
+) -> dict[str, Any]:
+    """Bind every field by comparing exact canonical bytes, including types and LF."""
+    activation, _ = _historical_identity(request)
+    try:
+        data = json.loads(raw.decode("ascii"))
+        if not isinstance(data, dict):
+            raise ValueError
+        actor, issued = data.get("actor"), data.get("issued_at")
+        if (
+            not isinstance(actor, str)
+            or not re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?", actor)
+            or "--" in actor
+            or type(issued) is not int or issued < 1
+        ):
+            raise ValueError
+    except (ValueError, RecursionError) as error:
+        raise DeploymentError("Malformed historical checkpoint.") from error
+    for key in ("policy_sha256", "evidence_sha256", "activation_receipt_sha256", "package_sha256"):
+        _require_digest(data.get(key), label=key)
+    _require_sha(data.get("main_sha"), label="Historical workflow authority")
+    _require_digest(active.receipt_sha256, label="Current receipt")
+    expected = {
+        "schema_version": 1, "scope": "production-historical-rollback-v1",
+        "repository": "NTHU-Physics-SA-IT/PhysArchive",
+        "main_sha": data["main_sha"], "actor": actor, "policy_sha256": data["policy_sha256"],
+        "issued_at": issued, "expires_at": issued + 1800,
+        "active_sha": active.active_sha, "active_receipt_sha256": active.receipt_sha256,
+        "target_sha": request.target_sha, "source_ci_run_id": request.source_ci_run_id,
+        "source_ci_run_attempt": 1, "database_revision": active.database_revision,
+        "manifest_sha256": candidate["manifest_sha256"],
+        "candidate_receipt_sha256": candidate["candidate_receipt_sha256"],
+        "package_sha256": data["package_sha256"], "image_digests": candidate["image_digests"],
+        "activation_request_id": f"activation-{activation}",
+        "activation_receipt_sha256": data["activation_receipt_sha256"],
+        "evidence_sha256": data["evidence_sha256"],
+        "original_ci_artifacts_available": False, "original_archive_verified": False,
+    }
+    if raw != _canonical_json(expected):
+        raise DeploymentError("Historical authorization disagrees with retained state.")
+    return expected
+
+
+def _historical_fields(actual: dict[str, Any], expected: dict[str, Any]) -> None:
+    if (
+        not expected.keys() <= actual.keys()
+        or _canonical_json({key: actual[key] for key in expected}) != _canonical_json(expected)
+    ):
+        raise DeploymentError("Historical receipt or request mismatch.")
+
+
+def _inspect_retained_images(docker: str, release: Path) -> None:
+    # Exact local registry digest references only. No pull or container start.
+    manifest = read_env_file(release / "release-manifest.env")
+    for component in ("frontend", "backend", "nginx"):
+        name = manifest.get(f"{component}_image", "")
+        if not IMAGE_PATTERN.fullmatch(name):
+            raise DeploymentError("Historical image is not pinned.")
+        tag, digest = name.split("@")
+        reference = tag.rsplit(":", 1)[0] + "@" + digest
+        try:
+            result = subprocess.run(
+                [docker, "image", "inspect", "--format", "{{.Os}}/{{.Architecture}}",
+                 "--", reference],
+                text=True, capture_output=True, check=False, timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise DeploymentError("Historical image inspection unavailable.") from error
+        if result.returncode != 0 or result.stdout.strip() != "linux/amd64":
+            raise DeploymentError("Missing or incompatible retained image.")
+
+
 class DeploymentStore:
     def __init__(self, config: DeploymentConfig):
         self.config = config
@@ -1584,7 +1738,7 @@ class DeploymentController:
         | None = None,
     ) -> dict[str, Any]:
         request.validate()
-        if request.operation != "activate":
+        if request.operation != "activate" or request.request_id.startswith("history-"):
             raise DeploymentError("Normal start requires an activation request.")
         active = self.store.load_active()
         self.store.verify_active_views(active)
@@ -1683,9 +1837,151 @@ class DeploymentController:
                 raise PreflightFailure(evidence)
         return candidate
 
+    def _historical_copy(self, request: RequestContract) -> Path:
+        _historical_identity(request)
+        return self.config.requests_dir / f"{request.request_id}.checkpoint"
+
+    def _verify_historical_records(
+        self, request: RequestContract, active: ActiveRecord,
+        candidate: dict[str, Any], statement: dict[str, Any],
+    ) -> None:
+        activation, attempt = _historical_identity(request)
+        rid = statement["activation_request_id"]
+        receipt_path = self.config.receipts_dir / f"{rid}.json"
+        release = Path(candidate["release_directory"])
+        marker = release / ".activated"
+        if (
+            active.active_sha == request.target_sha
+            or active.previous_active_sha != request.target_sha
+            or active.receipt_reference != str(
+                self.config.receipts_dir / f"{active.activation_request_id}.json"
+            )
+            or release.is_symlink()
+            or receipt_path.is_symlink()
+            or not receipt_path.is_file()
+            or sha256_file(receipt_path) != statement["activation_receipt_sha256"]
+            or marker.is_symlink() or not marker.is_file()
+            or marker.stat().st_nlink != 1 or marker.stat().st_size != 65
+            or marker.read_bytes() != (statement["manifest_sha256"] + "\n").encode()
+        ):
+            raise DeploymentError("Historical release evidence is incomplete.")
+        current = _load_json(Path(active.receipt_reference), label="current activation")
+        _historical_fields(current, {
+            "schema_version": 1, "request_id": active.activation_request_id,
+            "resulting_active_sha": active.active_sha, "target_sha": active.active_sha,
+            "previous_active_sha": request.target_sha,
+            "release_manifest_sha256": active.manifest_sha256,
+            "database_revision_after": active.database_revision,
+        })
+        if (current.get("kind"), current.get("outcome")) not in (
+            ("production-activation", "active"), ("production-rollback", "rolled-back")
+        ):
+            raise DeploymentError("Historical current receipt outcome disagrees.")
+        candidate_record = _load_json(release / "candidate-receipt.json", label="retained candidate")
+        _historical_fields(read_env_file(release / "release-manifest.env"), {
+            "source_archive_sha256": statement["package_sha256"],
+            "release_files_sha256": candidate_record["release_files_sha256"],
+            "workflow_run_id": str(request.source_ci_run_id), "workflow_run_attempt": "1",
+        })
+        _historical_fields(candidate_record, {
+            "workflow_run_id": request.source_ci_run_id, "workflow_run_attempt": 1,
+            "source_ci_run_id": request.source_ci_run_id, "source_ci_run_attempt": 1,
+            "package_sha256": statement["package_sha256"], "image_digests": statement["image_digests"],
+        })
+        retained = self.store.load_request(rid)
+        identity = {
+            "schema_version": 1, "request_id": rid, "target_sha": request.target_sha,
+            "source_ci_run_id": request.source_ci_run_id, "source_ci_run_attempt": 1,
+        }
+        _historical_fields(retained, {
+            **identity, "operation": "activate", "state": "ACTIVE", "phase": "finalized",
+            "failure": None, "workflow_run_id": activation, "workflow_run_attempt": attempt,
+            "receipt_reference": str(receipt_path), "receipt_sha256": statement["activation_receipt_sha256"],
+        })
+        _historical_fields(_load_json(receipt_path, label="historical activation"), {
+            **identity, "kind": "production-activation", "outcome": "active",
+            "github_environment": "production", "resulting_active_sha": request.target_sha,
+            "activation_workflow_run_id": activation, "activation_workflow_run_attempt": attempt,
+            "previous_active_sha": retained["previous_active_sha"],
+            "candidate_receipt_sha256": statement["candidate_receipt_sha256"],
+            "release_manifest_sha256": statement["manifest_sha256"],
+            "image_digests": statement["image_digests"],
+            "database_revision_before": active.database_revision,
+            "database_revision_after": active.database_revision,
+            "migration_risk_class": 0, "health_outcome": "green",
+            "critical_error_count": 0, "restart_stability": "stable",
+        })
+
+    def _verify_historical(
+        self, request: RequestContract, active: ActiveRecord, candidate: dict[str, Any],
+        *, worker: bool = False, finalizing: bool = False,
+    ) -> bytes:
+        sealed = self._historical_copy(request)
+        live = self.config.state_root / "historical-rollback.json"
+        if not worker:
+            for path in (
+                sealed, self.store._request_path(request.request_id),
+                self._engine_evidence_path(request.request_id),
+                self._engine_failure_evidence_path(request.request_id),
+                self.config.receipts_dir / f"{request.request_id}.json",
+            ):
+                if path.exists() or path.is_symlink():
+                    raise DeploymentError("Historical request already consumed.")
+        raw = _read_checkpoint(self.config, sealed if worker else live, request.request_id)
+        statement = _historical_statement(raw, request, active, candidate)
+        if not finalizing:
+            _check_historical_time(statement)
+        try:
+            self._verify_historical_records(request, active, candidate, statement)
+        except OSError as error:
+            raise DeploymentError("Historical release evidence unavailable.") from error
+        if self._expected_candidate_revision(candidate) != active.database_revision:
+            raise DeploymentError("Historical migration head disagrees.")
+        if not finalizing:
+            _inspect_retained_images(self.config.docker, Path(candidate["release_directory"]))
+            if _live_database_revision(docker=self.config.docker) != active.database_revision:
+                raise DeploymentError("Live database does not match the historical ledger.")
+            if active != self.store.load_active():
+                raise DeploymentError("Historical predecessor changed.")
+            self.store.verify_active_views(active)
+            # Reopen the live root checkpoint after slow local queries. The
+            # consumed copy alone never gives permission to invoke an engine.
+            if _read_checkpoint(self.config, live, request.request_id) != raw:
+                raise DeploymentError("Historical checkpoint changed.")
+            _check_historical_time(statement)
+        return raw
+
+    def _historical_inputs(self, request: RequestContract) -> tuple[ActiveRecord, bytes]:
+        _historical_identity(request)
+        active = self.store.load_active()
+        self.store.verify_active_views(active)
+        self._verify_runtime(active)
+        candidate = verify_candidate(self.config, request.target_sha, request, allow_activated=True)
+        return active, self._verify_historical(request, active, candidate)
+
+    def historical_check(self, request: RequestContract) -> dict[str, Any]:
+        self._historical_inputs(request)
+        return {"schema_version": 1, "request_id": request.request_id, "outcome": "historical-match"}
+
+    def historical_start(self, request: RequestContract) -> dict[str, Any]:
+        self.historical_check(request)
+        # Preserve normal Class 0 preflight. It owns its own lock, so repeat
+        # every independent check under the controller lock afterwards.
+        self.preflight(request.target_sha, request)
+        with MutationLock(self.config.mutation_lock):
+            active, raw = self._historical_inputs(request)
+            _consume_checkpoint(self._historical_copy(request), raw)
+            _, created = self.store.prepare_request(request, previous_active_sha=active.active_sha)
+            if not created:
+                raise DeploymentError("Historical request already consumed.")
+        return self._dispatch_rollback(request)
+
     def rollback_start(self, request: RequestContract) -> dict[str, Any]:
         request.validate()
-        if request.operation != "rollback":
+        if (
+            request.operation != "rollback" or request.request_id.startswith("history-")
+            or request.target_sha in HISTORICAL_TARGETS
+        ):
             raise DeploymentError("Rollback start requires a rollback request.")
         active = self.store.load_active()
         self.store.verify_active_views(active)
@@ -1699,6 +1995,9 @@ class DeploymentController:
         )
         if not created:
             return prepared
+        return self._dispatch_rollback(request)
+
+    def _dispatch_rollback(self, request: RequestContract) -> dict[str, Any]:
         try:
             self.dispatch_worker(request.request_id, rollback=True)
         except DeploymentError as error:
@@ -1709,6 +2008,10 @@ class DeploymentController:
                 failure={"code": "worker-dispatch-failed", "message": str(error)},
             )
             raise
+        # A historical worker acknowledges dispatch under its mutation lock.
+        # Never overwrite its progress from the launching process.
+        if request.request_id.startswith("history-"):
+            return self.store.load_request(request.request_id)
         return self.store.mark_worker_dispatched(request.request_id)
 
     def resume(self, request_id: str) -> dict[str, Any]:
@@ -1726,6 +2029,9 @@ class DeploymentController:
         try:
             self.dispatch_worker(request_id, rollback=rollback)
         except DeploymentError as error:
+            if request_id.startswith("history-"):
+                # Leave the durable retry state to the locked worker.
+                raise
             self.store.mark_recoverable(
                 request_id,
                 phase="finalization-retry-required",
@@ -1733,6 +2039,8 @@ class DeploymentController:
                 message=str(error),
             )
             raise
+        if request_id.startswith("history-"):
+            return self.store.load_request(request_id)
         return self.store.mark_worker_dispatched(request_id)
 
     def reconcile_activation(self, request_id: str) -> dict[str, Any]:
@@ -2053,6 +2361,13 @@ class DeploymentController:
                 raise DeploymentError(
                     "Worker operation disagrees with its fixed entrypoint."
                 )
+            historical = request_id.startswith("history-")
+            if (
+                request_id != request["request_id"]
+                or (historical and not rollback)
+                or (rollback and historical != (request["target_sha"] in HISTORICAL_TARGETS))
+            ):
+                raise DeploymentError("Worker historical boundary disagrees.")
             active = self.store.load_active()
             if active.active_sha == request["target_sha"]:
                 self._verify_runtime(active)
@@ -2060,7 +2375,12 @@ class DeploymentController:
                     request_id, active, rollback=rollback
                 )
             self.store.verify_active_views(active)
-            self._verify_runtime(active)
+            # The ledger may still name the predecessor after a completed
+            # cutover. Defer this one runtime check until the worker has
+            # proved the sealed transition and complete engine evidence.
+            historical_retry = historical and request["state"] == "ROLLING_BACK"
+            if not historical_retry:
+                self._verify_runtime(active)
             if active.active_sha != request["previous_active_sha"]:
                 raise DeploymentError(
                     "Active production changed after request preparation."
@@ -2076,7 +2396,10 @@ class DeploymentController:
                 contract,
                 allow_activated=rollback or request["state"] == "ACTIVATING",
             )
-            if request["state"] == "PREPARED":
+            prepared = request["state"] == "PREPARED"
+            if prepared:
+                if historical:
+                    self.store.mark_worker_dispatched(request_id)
                 request = self.store.transition(
                     request_id,
                     "ROLLING_BACK" if rollback else "ACTIVATING",
@@ -2086,7 +2409,24 @@ class DeploymentController:
             marker = Path(candidate["release_directory"]) / ".activated"
             finalization_started = False
             try:
+                if historical:
+                    # Only the initial worker can start a historical engine.
+                    # A retry may only finalize complete prior engine evidence,
+                    # never re-run an ambiguous or interrupted engine.
+                    if (
+                        self._engine_failure_evidence_path(request_id).exists()
+                        or evidence_path.is_symlink()
+                        or (prepared and evidence_path.exists())
+                        or (not prepared and (not historical_retry or not evidence_path.is_file()))
+                        or not marker.is_file()
+                    ):
+                        raise DeploymentError("Ambiguous historical engine state.")
+                    self._verify_historical(
+                        contract, active, candidate, worker=True, finalizing=not prepared
+                    )
                 if not (evidence_path.is_file() and marker.is_file()):
+                    if historical and not prepared:
+                        raise DeploymentError("Historical finalization evidence unavailable.")
                     if evidence_path.exists() or (marker.exists() and not rollback):
                         raise DeploymentError(
                             "Activation completion evidence is partial."
@@ -2097,9 +2437,6 @@ class DeploymentController:
                     evidence, candidate, active, rollback=rollback
                 )
                 finalization_started = True
-                receipt_path, receipt_digest = self._write_receipt(
-                    request, active, candidate, evidence
-                )
                 new_active = ActiveRecord(
                     schema_version=1,
                     active_sha=request["target_sha"],
@@ -2113,6 +2450,21 @@ class DeploymentController:
                     activated_at=evidence["completed_at"],
                     database_revision=evidence["database_revision_after"],
                     previous_active_sha=active.active_sha,
+                    receipt_reference=None,
+                    receipt_sha256=None,
+                )
+                if historical_retry:
+                    if _live_database_revision(docker=self.config.docker) != new_active.database_revision:
+                        raise DeploymentError("Historical finalization database drift.")
+                    runtime = self._verify_runtime(new_active)
+                    if any(item.get("restart_count") != 0 for item in runtime.values()):
+                        raise DeploymentError("Historical rollback runtime restarted.")
+                    self._verify_current_health()
+                receipt_path, receipt_digest = self._write_receipt(
+                    request, active, candidate, evidence
+                )
+                new_active = dataclass_replace(
+                    new_active,
                     receipt_reference=str(receipt_path),
                     receipt_sha256=receipt_digest,
                 )
@@ -2205,13 +2557,14 @@ def _parser() -> argparse.ArgumentParser:
     rollback_preflight.add_argument("target_sha")
     rollback_preflight.add_argument("source_ci_run_id", type=int)
     rollback_preflight.add_argument("source_ci_run_attempt", type=int)
-    rollback_start = subparsers.add_parser("rollback-start")
-    rollback_start.add_argument("target_sha")
-    rollback_start.add_argument("request_id")
-    rollback_start.add_argument("source_ci_run_id", type=int)
-    rollback_start.add_argument("source_ci_run_attempt", type=int)
-    rollback_start.add_argument("workflow_run_id", type=int)
-    rollback_start.add_argument("workflow_run_attempt", type=int)
+    for name in ("rollback-start", "historical-check", "historical-start"):
+        rollback_start = subparsers.add_parser(name)
+        rollback_start.add_argument("target_sha")
+        rollback_start.add_argument("request_id")
+        rollback_start.add_argument("source_ci_run_id", type=int)
+        rollback_start.add_argument("source_ci_run_attempt", type=int)
+        rollback_start.add_argument("workflow_run_id", type=int)
+        rollback_start.add_argument("workflow_run_attempt", type=int)
     worker = subparsers.add_parser("worker")
     worker.add_argument("request_id")
     rollback_worker = subparsers.add_parser("rollback-worker")
@@ -2291,6 +2644,10 @@ def main() -> int:
                     "candidate_receipt_sha256": candidate["candidate_receipt_sha256"],
                 }
             )
+        elif args.command == "historical-check":
+            _print_json(controller.historical_check(_request_from_args(args, operation="rollback")))
+        elif args.command == "historical-start":
+            _print_json(controller.historical_start(_request_from_args(args, operation="rollback")))
         elif args.command == "rollback-start":
             _print_json(
                 controller.rollback_start(

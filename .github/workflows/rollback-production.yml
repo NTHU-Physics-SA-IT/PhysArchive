@@ -7,6 +7,14 @@ on:
         description: Exact retained previous production SHA
         required: true
         type: string
+      evidence_source:
+        description: Historical exception requires an operator signature and a host checkpoint
+        required: true
+        type: choice
+        default: github-original
+        options:
+          - github-original
+          - historical-exception
 
 permissions:
   actions: read
@@ -23,8 +31,9 @@ jobs:
     outputs:
       source_ci_run_id: ${{ steps.full.outputs.source_ci_run_id }}
       source_ci_run_attempt: ${{ steps.full.outputs.source_ci_run_attempt }}
-      manifest_sha256: ${{ steps.artifacts.outputs.release_manifest_sha256 }}
-      receipt_sha256: ${{ steps.artifacts.outputs.candidate_receipt_sha256 }}
+      manifest_sha256: ${{ steps.artifacts.outputs.release_manifest_sha256 || steps.history.outputs.manifest_sha256 }}
+      receipt_sha256: ${{ steps.artifacts.outputs.candidate_receipt_sha256 || steps.history.outputs.candidate_receipt_sha256 }}
+      ticket: ${{ steps.history.outputs.ticket }}
     steps:
       - name: Checkout current protected workflow source
         uses: actions/checkout@v7
@@ -34,9 +43,14 @@ jobs:
       - name: Require current main workflow authority
         env:
           TARGET_SHA: ${{ inputs.target_sha }}
+          EVIDENCE_SOURCE: ${{ inputs.evidence_source }}
         run: |
           set -euo pipefail
           [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]
+          case "$EVIDENCE_SOURCE" in
+            github-original|historical-exception) ;;
+            *) exit 2 ;;
+          esac
           test "$GITHUB_REF" = refs/heads/main
           git fetch --no-tags origin main
           test "$(git rev-parse origin/main)" = "$GITHUB_SHA"
@@ -66,7 +80,20 @@ jobs:
             --release-sha '${{ inputs.target_sha }}' \
             --output "$GITHUB_OUTPUT"
 
+      - name: Verify exceptional historical authority before the environment
+        if: inputs.evidence_source == 'historical-exception'
+        id: history
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVIDENCE_SOURCE: ${{ inputs.evidence_source }}
+          TARGET_SHA: ${{ inputs.target_sha }}
+          SOURCE_RUN: ${{ steps.full.outputs.source_ci_run_id }}
+          SOURCE_ATTEMPT: ${{ steps.full.outputs.source_ci_run_attempt }}
+          HISTORICAL_APPROVAL: ${{ vars.PHYSARCHIVE_HISTORICAL_APPROVAL }}
+        run: python3 -I -B -S scripts/ci/historical_permit.py authorize
+
       - name: Download target image authority
+        if: inputs.evidence_source == 'github-original'
         uses: actions/download-artifact@v8
         with:
           name: production-image-authority-${{ inputs.target_sha }}
@@ -76,6 +103,7 @@ jobs:
           run-id: ${{ steps.full.outputs.source_ci_run_id }}
 
       - name: Download target candidate receipt
+        if: inputs.evidence_source == 'github-original'
         uses: actions/download-artifact@v8
         with:
           name: production-candidate-receipt-${{ inputs.target_sha }}
@@ -85,8 +113,10 @@ jobs:
           run-id: ${{ steps.full.outputs.source_ci_run_id }}
 
       - name: Bind rollback target artifacts
+        if: inputs.evidence_source == 'github-original'
         id: artifacts
         run: |
+          set -euo pipefail
           git show '${{ inputs.target_sha }}:docker/docker-compose.prod.yml' \
             >"$RUNNER_TEMP/rollback-target-compose.yml"
           python3 scripts/ci/validate_activation_authority.py \
@@ -103,6 +133,14 @@ jobs:
     runs-on: ubuntu-latest
     environment: production
     timeout-minutes: 30
+    env:
+      EVIDENCE_SOURCE: ${{ inputs.evidence_source }}
+      TARGET_SHA: ${{ inputs.target_sha }}
+      SOURCE_RUN: ${{ needs.authority.outputs.source_ci_run_id }}
+      SOURCE_ATTEMPT: ${{ needs.authority.outputs.source_ci_run_attempt }}
+      EXPECTED_TICKET: ${{ needs.authority.outputs.ticket }}
+      EXPECTED_MANIFEST: ${{ needs.authority.outputs.manifest_sha256 }}
+      EXPECTED_RECEIPT: ${{ needs.authority.outputs.receipt_sha256 }}
     steps:
       - name: Checkout current protected workflow source
         uses: actions/checkout@v7
@@ -130,6 +168,26 @@ jobs:
             --triggering-actor "$TRIGGERING_ACTOR" \
             --authority-file .github/production-deploy-authority.json
 
+      - name: Recheck exact Full attempt and chosen evidence before SSH
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HISTORICAL_APPROVAL: ${{ vars.PHYSARCHIVE_HISTORICAL_APPROVAL }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_MANIFEST" =~ ^[a-f0-9]{64}$ && "$EXPECTED_RECEIPT" =~ ^[a-f0-9]{64}$ ]]
+          authority="$RUNNER_TEMP/full-after.env"
+          python3 scripts/ci/validate_candidate_source_run.py \
+            --repository "$GITHUB_REPOSITORY" --release-sha "$TARGET_SHA" --output "$authority"
+          grep -Fxq "source_ci_run_id=$SOURCE_RUN" "$authority"
+          grep -Fxq "source_ci_run_attempt=$SOURCE_ATTEMPT" "$authority"
+          case "$EVIDENCE_SOURCE" in
+            historical-exception)
+              [[ "$EXPECTED_TICKET" =~ ^history-[0-9a-f]{64}$ ]]
+              python3 -I -B -S scripts/ci/historical_permit.py authorize ;;
+            github-original) test -z "$EXPECTED_TICKET" ;;
+            *) exit 2 ;;
+          esac
+
       - name: Configure restricted production SSH identity
         env:
           ACTIVATION_HOST: ${{ secrets.PRODUCTION_ACTIVATION_HOST }}
@@ -148,11 +206,8 @@ jobs:
         env:
           ACTIVATION_HOST: ${{ secrets.PRODUCTION_ACTIVATION_HOST }}
           ACTIVATION_USER: ${{ secrets.PRODUCTION_ACTIVATION_USER }}
-          TARGET_SHA: ${{ inputs.target_sha }}
-          SOURCE_RUN: ${{ needs.authority.outputs.source_ci_run_id }}
-          SOURCE_ATTEMPT: ${{ needs.authority.outputs.source_ci_run_attempt }}
-          EXPECTED_MANIFEST: ${{ needs.authority.outputs.manifest_sha256 }}
-          EXPECTED_RECEIPT: ${{ needs.authority.outputs.receipt_sha256 }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HISTORICAL_APPROVAL: ${{ vars.PHYSARCHIVE_HISTORICAL_APPROVAL }}
           CURRENT_MAIN_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
@@ -160,6 +215,14 @@ jobs:
             -o BatchMode=yes -o StrictHostKeyChecking=yes \
             "$ACTIVATION_USER@$ACTIVATION_HOST")
           "${ssh_command[@]}" status >"$RUNNER_TEMP/production-status.json"
+          if [[ "$EVIDENCE_SOURCE" == historical-exception ]]; then
+            "${ssh_command[@]}" \
+              "historical-check $TARGET_SHA $EXPECTED_TICKET $SOURCE_RUN $SOURCE_ATTEMPT $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT" \
+              >"$RUNNER_TEMP/historical-check.json"
+            "${ssh_command[@]}" "observe $TARGET_SHA $SOURCE_RUN $SOURCE_ATTEMPT" \
+              >"$RUNNER_TEMP/historical-observe.json"
+            python3 -I -B -S scripts/ci/historical_permit.py host
+          fi
           "${ssh_command[@]}" \
             "rollback-preflight $TARGET_SHA $SOURCE_RUN $SOURCE_ATTEMPT" \
             >"$RUNNER_TEMP/rollback-preflight.json"
@@ -178,7 +241,19 @@ jobs:
           PY
           request_id="rollback-$GITHUB_RUN_ID"
           state="$RUNNER_TEMP/rollback-state.json"
-          if ! "${ssh_command[@]}" "request-status $request_id" >"$state" 2>/dev/null; then
+          if [[ "$EVIDENCE_SOURCE" == historical-exception ]]; then
+            request_id="$EXPECTED_TICKET"
+            python3 -I -B -S scripts/ci/historical_permit.py final
+            git fetch --no-tags origin main
+            test "$(git rev-parse origin/main)" = "$CURRENT_MAIN_SHA"
+            "${ssh_command[@]}" \
+              "historical-start $TARGET_SHA $request_id $SOURCE_RUN $SOURCE_ATTEMPT $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT" \
+              >"$state"
+          elif [[ "$EVIDENCE_SOURCE" != github-original ]]; then
+            exit 2
+          elif [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
+            "${ssh_command[@]}" "request-status $request_id" >"$state"
+          else
             git fetch --no-tags origin main
             test "$(git rev-parse origin/main)" = "$CURRENT_MAIN_SHA"
             "${ssh_command[@]}" \
@@ -210,12 +285,26 @@ jobs:
           done
           test "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$state")" = ROLLED_BACK
           "${ssh_command[@]}" "receipt $request_id" >"$RUNNER_TEMP/production-rollback-receipt.json"
+          if [[ "$EVIDENCE_SOURCE" == historical-exception ]]; then
+            "${ssh_command[@]}" status >"$RUNNER_TEMP/rollback-after.json"
+            python3 -I -B -S scripts/ci/historical_permit.py result
+          fi
 
       - name: Upload durable production rollback receipt
+        if: inputs.evidence_source == 'github-original'
         uses: actions/upload-artifact@v7
         with:
           name: production-rollback-receipt-${{ inputs.target_sha }}
           path: ${{ runner.temp }}/production-rollback-receipt.json
+          if-no-files-found: error
+          retention-days: 365
+
+      - name: Upload checked historical summary without private backup references
+        if: inputs.evidence_source == 'historical-exception'
+        uses: actions/upload-artifact@v7
+        with:
+          name: historical-rollback-summary-${{ inputs.target_sha }}
+          path: ${{ runner.temp }}/historical-rollback-summary.json
           if-no-files-found: error
           retention-days: 365
 
