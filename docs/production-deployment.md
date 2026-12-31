@@ -457,10 +457,15 @@ without rerunning backup or activation. A repeated identical request is a
 status lookup; conflicting reuse is rejected. A systemd-owned worker continues
 after SSH/runner disconnect, and a receipt-finalization retry uses existing
 engine evidence without rerunning backup or activation. During polling, the
-workflow periodically asks the controller to resume; the controller dispatches
-only when the original worker is inactive and either the target ledger is
-already committed or the request is explicitly in the finalization-retry
-phase.
+workflow periodically asks the controller to resume. The original worker must
+be inactive. For a historical request its transient unit must also be unloaded,
+including when the ledger has already committed. Ordinary requests require
+the committed target ledger or an explicit finalization-retry phase.
+A [historical rollback](runbooks/historical-rollback.md#revocation-and-interrupted-operations)
+may also recover from a missing retry marker after a storage failure. If the
+ledger has not advanced, the controller must prove the original engine
+completed and the target is healthy before redispatch and again under the
+worker lock. No recovery worker can repeat the historical cutover.
 
 An engine process that exits unsuccessfully may also atomically leave root-only
 sanitized failure evidence at `requests/<request-id>.failure.json`. This record is

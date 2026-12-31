@@ -132,6 +132,29 @@ ambiguous engine outcome requires human investigation. Only verified
 completion evidence can be finalized after expiry, without a second engine
 call. Never restore an older checkpoint or request directory in isolation.
 
+If writing the receipt or ledger fails, the request may remain in
+`ROLLING_BACK` with phase `rollback-engine` because even the retry marker
+could not be written. After storage recovers, the existing `resume` operation
+can finish the same request while polling continues. Rescheduling requires
+confirmed collection of the original transient unit. Only a successful
+`systemctl show` reporting both `LoadState=not-found` and
+`ActiveState=inactive` qualifies. A oneshot in `activating` may still be
+executing. Transitions or uncertain states never authorize dispatch.
+
+While the ledger still names the predecessor, recovery requires prior
+dispatch, a matching spent checkpoint, complete engine and backup evidence,
+and no failure evidence or conflicting receipt. Engine start must be on or
+after request creation and completion on or after start. Equal timestamps
+are valid at one-second resolution. The controller checks the retained
+release, live database, healthy target runtime with zero container restarts
+and absence of any newer or same-time request under the mutation lock before
+dispatch and again in the worker. A missing or conflicting proof stops
+recovery. If the ledger already records this exact committed request,
+the existing repair of compatibility views and terminal request state
+still applies. When polling ends or evidence
+does not agree, reconcile the incident before any further action. Never
+submit a new start to finish an interrupted request.
+
 GitHub matches the final request, receipt bytes and committed ledger.
 Only an allowlisted summary is uploaded for this path. Preserve the full
 private host receipt and decision records separately. A failed final check
