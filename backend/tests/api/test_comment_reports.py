@@ -436,7 +436,7 @@ async def test_system_issue_read_state_is_explicit_global_and_survives_restore(
             report = await session.get(SystemIssueReport, report_id)
             report.github_issue_number = 123
             report.github_issue_url = (
-                "https://github.com/NTHU-Physics-SA-IT/PastExamWeb_PHY/issues/123"
+                "https://github.com/NTHU-Physics-SA-IT/PhysArchive/issues/123"
             )
             session.add(report)
             await session.commit()

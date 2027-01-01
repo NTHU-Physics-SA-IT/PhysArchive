@@ -8,6 +8,7 @@ from app.api.services.reports import _safe_github_issue_url
 @pytest.mark.parametrize(
     "url",
     [
+        "https://github.com/NTHU-Physics-SA-IT/PhysArchive/issues/123",
         "https://github.com/NTHU-Physics-SA-IT/PastExamWeb_PHY/issues/123",
         "https://github.com/PingScientist/PastExamWeb_PHY/issues/123",
     ],
@@ -21,6 +22,8 @@ def test_safe_github_issue_url_accepts_current_and_legacy_repositories(url):
 @pytest.mark.parametrize(
     "url",
     [
+        "https://github.com/OtherOwner/PhysArchive/issues/123",
+        "https://github.com/PingScientist/PhysArchive/issues/123",
         "https://github.com/OtherOwner/PastExamWeb_PHY/issues/123",
         "https://github.com/NTHU-Physics-SA-IT/OtherRepository/issues/123",
     ],
@@ -34,7 +37,7 @@ def test_safe_github_issue_url_rejects_different_repository(url):
 def test_safe_github_issue_url_rejects_mismatched_issue_number():
     report = SimpleNamespace(
         github_issue_url=(
-            "https://github.com/NTHU-Physics-SA-IT/PastExamWeb_PHY/issues/124"
+            "https://github.com/NTHU-Physics-SA-IT/PhysArchive/issues/124"
         ),
         github_issue_number=123,
     )
