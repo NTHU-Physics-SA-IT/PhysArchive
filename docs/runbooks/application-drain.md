@@ -77,8 +77,9 @@ Add `--reconciler "$RECONCILER"` when that worker exists. A result with
 `reconciler_observed=false` cannot establish that the runner is disabled.
 Verify external schedulers separately. Require all workers to overlap for
 at least 30 seconds, with contiguous sequences, monotonic counters, no
-clock jump over 250 ms in the wall-to-monotonic offset, and each interval
-and final sample age at most five seconds. Recheck the enrolled generations
+clock jump over 250 ms in the wall-to-monotonic offset through the time of
+reading, and each interval and final sample age at most five seconds on
+both clocks. Recheck the enrolled generations
 and host evidence after capture.
 
 - Exit 2, `unavailable`, any process error or missing output invalidates

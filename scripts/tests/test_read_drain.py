@@ -19,12 +19,13 @@ finally:
 
 SECOND = 1_000_000_000
 NOW = 1_800_000_000 * SECOND
+MONO_NOW = 132 * SECOND
 PINS = [item for n in range(11, 15) for item in ("--worker", f"{n}:{n:032x}")]
 ALL = [*PINS, "--reconciler", f"15:{15:032x}"]
 UNAVAILABLE = {"schema": 1, "state": "unavailable", "drain_verified": False}
 
 
-def frames(*, workers=4, seconds=32, now=NOW):
+def frames(*, workers=4, seconds=32, now=NOW, mono=MONO_NOW):
     for tick in range(0, seconds + 1, 2):
         for pid in range(11, 11 + workers):
             yield {
@@ -34,7 +35,7 @@ def frames(*, workers=4, seconds=32, now=NOW):
                 "generation": f"{pid:032x}",
                 "sequence": 50 + tick // 2,
                 "time_ns": now - (seconds - tick) * SECOND,
-                "monotonic_ns": (100 + tick) * SECOND,
+                "monotonic_ns": mono - (seconds - tick) * SECOND,
                 "state": "running",
                 "active": dict.fromkeys(KINDS, 0),
                 "started": dict.fromkeys(KINDS, 10),
@@ -45,9 +46,13 @@ def encode(rows):
     return b"".join(json.dumps(row).encode() + b"\n" for row in rows)
 
 
-def check(rows, args=PINS, now=NOW):
+def check(rows, args=PINS, now=NOW, drift=0):
     data = rows if isinstance(rows, bytes) else encode(rows)
-    with patch.object(reader.time, "time_ns", return_value=now):
+    mono = MONO_NOW + (now - NOW) + drift
+    with (
+        patch.object(reader.time, "time_ns", return_value=now),
+        patch.object(reader.time, "monotonic_ns", return_value=mono),
+    ):
         return reader.summarize(args, io.BytesIO(data))
 
 
@@ -181,6 +186,18 @@ class ReaderTests(unittest.TestCase):
             row["monotonic_ns"] -= 4 * SECOND
         self.assertEqual(check(rows), UNAVAILABLE)
 
+    def test_clock_change_after_last_heartbeat(self):
+        for age, drift in (
+            (0, 6 * SECOND),
+            (0, 250_000_001),
+            (0, -1),
+            (5 * SECOND, 1),
+        ):
+            with self.subTest(age=age, drift=drift):
+                self.assertEqual(
+                    check(frames(), now=NOW + age, drift=drift), UNAVAILABLE
+                )
+
     def test_freshness_and_overlap_are_per_worker(self):
         self.assertEqual(check(frames(), now=NOW - 1), UNAVAILABLE)
         self.assertEqual(check(frames(), now=NOW + 5 * SECOND + 1), UNAVAILABLE)
@@ -255,7 +272,7 @@ class ReaderTests(unittest.TestCase):
         for expected, state in enumerate(
             ("no_change_observed", "activity", "unavailable")
         ):
-            rows = list(frames(now=time.time_ns()))
+            rows = list(frames(now=time.time_ns(), mono=time.monotonic_ns()))
             if expected == 1:
                 rows[-1]["started"]["http"] += 1
             args = PINS if expected < 2 else ["--worker", "SENSITIVE"]

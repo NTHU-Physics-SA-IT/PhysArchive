@@ -121,9 +121,15 @@ def _observe(args: list[str], stream: BinaryIO) -> dict:
             first[pid] = row
         last[pid] = row
 
-    now = time.time_ns()
     _require(last.keys() == pins.keys())
-    _require(all(0 <= now - row["time_ns"] <= MAX_GAP for row in last.values()))
+    # A wall-clock adjustment after the last heartbeat can mask stale data.
+    now = time.time_ns()
+    mono = time.monotonic_ns()
+    offset = now - mono
+    _require(max(high, offset) - min(low, offset) <= MAX_CLOCK_DRIFT)
+    for row in last.values():
+        _require(0 <= now - row["time_ns"] <= MAX_GAP)
+        _require(0 <= mono - row["monotonic_ns"] <= MAX_GAP)
     common = min(
         min(row[key] for row in last.values()) - max(row[key] for row in first.values())
         for key in ("time_ns", "monotonic_ns")
