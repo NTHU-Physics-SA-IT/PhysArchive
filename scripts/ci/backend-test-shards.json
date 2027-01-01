@@ -2,6 +2,7 @@
   "schema_version": 1,
   "shards": {
     "a": [
+      "tests/unit/test_application_drain.py",
       "tests/unit/test_archive_submission_links.py",
       "tests/unit/test_archive_submission_review_revision.py",
       "tests/api/test_admin_attention_summary.py",
