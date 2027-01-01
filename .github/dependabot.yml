@@ -27,7 +27,11 @@ updates:
     commit-message:
       prefix: "chore"
     groups:
+      # pikepdf is pinned exactly and the PDF upload security check depends on
+      # that version, so it gets its own PR instead of blocking this group.
       uv-backend-minor-patch:
+        exclude-patterns:
+          - "pikepdf"
         update-types:
           - "minor"
           - "patch"
@@ -47,6 +51,23 @@ updates:
         update-types:
           - "minor"
           - "patch"
+    # These majors require Node 26.13 or newer, but releases run on Node 24.
+    # Remove these rules when the release runtime moves to a supported Node 26
+    # version, and upgrade the four packages together. Minor and patch updates
+    # stay enabled.
+    ignore:
+      - dependency-name: "semantic-release"
+        update-types:
+          - "version-update:semver-major"
+      - dependency-name: "@semantic-release/commit-analyzer"
+        update-types:
+          - "version-update:semver-major"
+      - dependency-name: "@semantic-release/release-notes-generator"
+        update-types:
+          - "version-update:semver-major"
+      - dependency-name: "@semantic-release/github"
+        update-types:
+          - "version-update:semver-major"
 
   - package-ecosystem: "npm"
     directory: "/frontend"
