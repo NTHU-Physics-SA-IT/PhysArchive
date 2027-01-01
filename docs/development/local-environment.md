@@ -4,7 +4,7 @@ Status: Active
 
 Source of truth for: Local environment identities, supported modes, and safe Compose use
 
-Applies to: Contributors and Agents running PastExamWeb_PHY outside production
+Applies to: Contributors and Agents running PhysArchive outside production
 
 Related documents:
 - [Validation policy](validation.md)

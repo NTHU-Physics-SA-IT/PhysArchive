@@ -6,7 +6,7 @@ Source of truth for: viewport taxonomy, responsive breakpoint authority,
 feature-owned viewport ranges, container-query separation, and responsive QA
 governance
 
-Applies to: PastExamWeb_PHY UI planning, implementation, review, and acceptance
+Applies to: PhysArchive UI planning, implementation, review, and acceptance
 
 Related documents:
 - [UI guidelines](guidelines.md)
@@ -19,7 +19,7 @@ This contract defines project vocabulary and ownership for responsive work. It
 does not change current production behavior or make physical-device detection
 part of the UI architecture.
 
-The class names below describe the CSS viewport used by the PastExamWeb_PHY
+The class names below describe the CSS viewport used by the PhysArchive
 interface. A desktop browser resized to `900px` is in **Tablet Portrait**. A
 physical tablet or any other browser viewport at `1400px` or wider is in
 **Desktop**. Code must not infer hardware, operating system, browser, or device

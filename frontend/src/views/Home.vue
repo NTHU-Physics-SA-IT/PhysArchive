@@ -527,7 +527,7 @@ function applyHomeSeo() {
           '@type': 'ImageObject',
           url: `${SITE_URL}/physics-symbol.png`,
         },
-        sameAs: ['https://github.com/NTHU-Physics-SA-IT/PastExamWeb_PHY'],
+        sameAs: ['https://github.com/NTHU-Physics-SA-IT/PhysArchive'],
       },
     ],
   })
