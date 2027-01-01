@@ -66,7 +66,7 @@
           <Button
             class="report-preview-action review-action-preview"
             as="a"
-            href="https://github.com/NTHU-Physics-SA-IT/PastExamWeb_PHY/issues"
+            href="https://github.com/NTHU-Physics-SA-IT/PhysArchive/issues"
             target="_blank"
             rel="noopener noreferrer"
             :label="$t('前往專案 Issues')"

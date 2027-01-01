@@ -29,7 +29,7 @@ it is not current operating authority merely because this index retains it.
 | [`../AGENTS.md`](../AGENTS.md) | Repository Agent constraints | Active | Applies to Agent work in this repository. |
 | [`../CLAUDE.md`](../CLAUDE.md) | Claude Code entry point | Active | Imports `AGENTS.md`; adds only Claude-specific notes. |
 | [`../CONTRIBUTING.md`](../CONTRIBUTING.md) | Human contribution, PR, CI, and release gates | Active | Human contributor workflow. |
-| [`../.agents/skills/pastexam-web/SKILL.md`](../.agents/skills/pastexam-web/SKILL.md) | PastExamWeb_PHY task routing and workflow | Active | Does not store project facts; follows `AGENTS.md` and canonical documents. |
+| [`../.agents/skills/pastexam-web/SKILL.md`](../.agents/skills/pastexam-web/SKILL.md) | PhysArchive task routing and workflow | Active | Does not store project facts; follows `AGENTS.md` and canonical documents. |
 | [`development/local-environment.md`](development/local-environment.md) | Local environment identities and safe Compose boundaries | Active | Canonical local environment contract; not a recovery runbook. |
 | [`development/backend-runtime-recovery.md`](development/backend-runtime-recovery.md) | Backend runtime diagnosis, controlled restart eligibility, and clean-start acceptance | Active | The checker is read-only; restart remains separately authorized. |
 | [`development/code-organization.md`](development/code-organization.md) | Code responsibility and pattern consistency | Active | Records current structure and intended ownership direction. |

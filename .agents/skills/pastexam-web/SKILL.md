@@ -1,13 +1,13 @@
 ---
 name: pastexam-web
-description: Route and execute work only in the PastExamWeb_PHY repository. Use for PastExamWeb_PHY feature development, debugging, code review, documentation, Vue/PrimeVue UI, FastAPI/SQLModel backend, Domain contracts, Alembic migrations, validation or CI, and production-readiness tasks.
+description: Route and execute work only in the PhysArchive repository. Use for PhysArchive feature development, debugging, code review, documentation, Vue/PrimeVue UI, FastAPI/SQLModel backend, Domain contracts, Alembic migrations, validation or CI, and production-readiness tasks.
 ---
 
-# PastExamWeb_PHY workflow
+# PhysArchive workflow
 
 ## Scope
 
-- Use this Skill only for work in the PastExamWeb_PHY repository.
+- Use this Skill only for work in the PhysArchive repository.
 - Follow the repository `AGENTS.md` before this workflow.
 - Treat the Active documents indexed by `docs/README.md` as the canonical
   sources for project facts and contracts.

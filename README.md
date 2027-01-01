@@ -6,7 +6,7 @@
   />
   <h1>清大物理考古系統</h1>
   <p>整理與查詢物理系課程的歷屆考題、解答與參考資料，並支援投稿、審核與管理流程。</p>
-  <a href="https://github.com/NTHU-Physics-SA-IT/PastExamWeb_PHY/actions/workflows/main.yml"><img alt="CI/CD Pipeline" src="https://img.shields.io/github/actions/workflow/status/NTHU-Physics-SA-IT/PastExamWeb_PHY/main.yml?label=CI%2FCD%20Pipeline"></a>
+  <a href="https://github.com/NTHU-Physics-SA-IT/PhysArchive/actions/workflows/main.yml"><img alt="CI/CD Pipeline" src="https://img.shields.io/github/actions/workflow/status/NTHU-Physics-SA-IT/PhysArchive/main.yml?label=CI%2FCD%20Pipeline"></a>
 </div>
 
 ## 功能
@@ -32,14 +32,14 @@
   <picture>
     <source
       media="(prefers-color-scheme: dark)"
-      srcset="https://raw.githubusercontent.com/NTHU-Physics-SA-IT/PastExamWeb_PHY/analytics-assets/umami-overview-dark.png"
+      srcset="https://raw.githubusercontent.com/NTHU-Physics-SA-IT/PhysArchive/analytics-assets/umami-overview-dark.png"
     />
     <source
       media="(prefers-color-scheme: light)"
-      srcset="https://raw.githubusercontent.com/NTHU-Physics-SA-IT/PastExamWeb_PHY/analytics-assets/umami-overview-light.png"
+      srcset="https://raw.githubusercontent.com/NTHU-Physics-SA-IT/PhysArchive/analytics-assets/umami-overview-light.png"
     />
     <img
-      src="https://raw.githubusercontent.com/NTHU-Physics-SA-IT/PastExamWeb_PHY/analytics-assets/umami-overview-light.png"
+      src="https://raw.githubusercontent.com/NTHU-Physics-SA-IT/PhysArchive/analytics-assets/umami-overview-light.png"
       alt="清大物理考古系統的 Umami 網站使用統計"
       width="820"
     />
@@ -76,8 +76,8 @@
 ### 1. 取得專案
 
 ```bash
-git clone https://github.com/NTHU-Physics-SA-IT/PastExamWeb_PHY.git
-cd PastExamWeb_PHY
+git clone https://github.com/NTHU-Physics-SA-IT/PhysArchive.git
+cd PhysArchive
 ```
 
 ### 2. 建立本地環境變數
@@ -138,7 +138,7 @@ Repository root 的 `.env` 沒有 consumer，僅保留 Git ignore 規則以防
 
 ## 參與貢獻
 
-1. 先查看目前 repository 的 [Issues](https://github.com/NTHU-Physics-SA-IT/PastExamWeb_PHY/issues)，確認是否已有相關討論。
+1. 先查看目前 repository 的 [Issues](https://github.com/NTHU-Physics-SA-IT/PhysArchive/issues)，確認是否已有相關討論。
 2. Fork repository，並從最新的 `main` 建立內容明確的功能或修正 branch。
 3. 完成修改與必要驗證後提交 commit。
 4. 對本 repository 的 `main` 建立 Pull Request，說明修改內容與驗證結果。

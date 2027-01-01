@@ -55,7 +55,7 @@
 ## README 圖片引用
 
 根目錄 `README.md` 目前使用下列 `<picture>` 結構，網址依 canonical
-repository `NTHU-Physics-SA-IT/PastExamWeb_PHY` 組成。這是已上線的引用，
+repository `NTHU-Physics-SA-IT/PhysArchive` 組成。這是已上線的引用，
 不是待取代的 placeholder：
 
 ```html
@@ -64,17 +64,17 @@ repository `NTHU-Physics-SA-IT/PastExamWeb_PHY` 組成。這是已上線的引�
     <source
       media="(prefers-color-scheme: dark)"
       srcset="
-        https://raw.githubusercontent.com/NTHU-Physics-SA-IT/PastExamWeb_PHY/analytics-assets/umami-overview-dark.png
+        https://raw.githubusercontent.com/NTHU-Physics-SA-IT/PhysArchive/analytics-assets/umami-overview-dark.png
       "
     />
     <source
       media="(prefers-color-scheme: light)"
       srcset="
-        https://raw.githubusercontent.com/NTHU-Physics-SA-IT/PastExamWeb_PHY/analytics-assets/umami-overview-light.png
+        https://raw.githubusercontent.com/NTHU-Physics-SA-IT/PhysArchive/analytics-assets/umami-overview-light.png
       "
     />
     <img
-      src="https://raw.githubusercontent.com/NTHU-Physics-SA-IT/PastExamWeb_PHY/analytics-assets/umami-overview-light.png"
+      src="https://raw.githubusercontent.com/NTHU-Physics-SA-IT/PhysArchive/analytics-assets/umami-overview-light.png"
       alt="清大物理考古系統的 Umami 網站使用統計"
       width="820"
     />
