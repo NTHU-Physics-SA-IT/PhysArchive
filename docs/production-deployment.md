@@ -331,6 +331,10 @@ ordinary activation.
 
 ## Read-only production observation
 
+The release image includes [application activity telemetry](runbooks/application-drain.md).
+It is disabled by default. A quiet window cannot authorize a switch or
+replace independent checks for other writers.
+
 The restricted host command surface includes one fixed diagnostic operation:
 
 ```text

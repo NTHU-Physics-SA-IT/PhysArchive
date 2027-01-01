@@ -163,6 +163,8 @@ jobs:
             ../scripts/tests/test_ci_minio_image.py \
             ../scripts/tests/test_dev_compose_schema_controls.py \
             ../scripts/tests/test_nginx_oauth_access_logging.py \
+            ../scripts/tests/test_application_drain_signals.py \
+            ../scripts/tests/test_read_drain.py \
             ../scripts/tests/test_minio_least_privilege_contract.py \
             ../scripts/tests/test_minio_least_privilege_integration.py \
             ../scripts/tests/test_minio_storage_preflight.py \

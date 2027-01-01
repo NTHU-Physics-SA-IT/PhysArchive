@@ -8,6 +8,7 @@ import logging
 import signal
 from collections.abc import Awaitable, Callable, Sequence
 
+from app.core import drain
 from app.core.config import settings
 from app.db.session import AsyncSessionLocal
 from app.services.permanent_deletion_reconciler import (
@@ -72,6 +73,7 @@ def _storage_factory() -> ExactVersionMinioAdapter:
     )
 
 
+@drain.observed("reconcile")
 async def _default_reconcile(**kwargs) -> ReconciliationSummary:
     return await reconcile_due_once(
         session_maker=AsyncSessionLocal,
@@ -141,6 +143,16 @@ def _install_signal_handlers(stop_event: asyncio.Event) -> None:
 
 
 async def _run(args: argparse.Namespace) -> None:
+    if not settings.DRAIN_TELEMETRY_ENABLED:
+        return await _run_passes(args)
+    drain.start("reconciler")
+    try:
+        await _run_passes(args)
+    finally:
+        await drain.stop()
+
+
+async def _run_passes(args: argparse.Namespace) -> None:
     if args.once:
         _log_summary(
             await _default_reconcile(

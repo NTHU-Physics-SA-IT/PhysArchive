@@ -28,6 +28,7 @@ from app.api.services.archive_submission_lifecycle import (
     restore_archive_submission_group,
     restore_archive_with_temporary_submissions,
 )
+from app.core import drain
 from app.core.config import settings
 from app.db.session import get_session
 from app.models.models import (
@@ -1236,7 +1237,8 @@ async def _remove_storage_object_if_unreferenced(
         return 0
 
     try:
-        get_minio_client().remove_object(settings.MINIO_BUCKET_NAME, object_name)
+        with drain.activity("cleanup"):
+            get_minio_client().remove_object(settings.MINIO_BUCKET_NAME, object_name)
         return 1
     except S3Error as exc:
         if exc.code in {"NoSuchKey", "NoSuchObject", "NoSuchBucket"}:

@@ -8,6 +8,7 @@ BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
 class Settings(BaseSettings):
     APP_ENVIRONMENT: str = "production"
+    DRAIN_TELEMETRY_ENABLED: bool = False
     DB_HOST: str
     DB_PORT: int
     DB_USER: str

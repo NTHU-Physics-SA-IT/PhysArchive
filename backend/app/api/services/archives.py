@@ -29,6 +29,7 @@ from app.api.services.submission_statistics import (
     get_submission_statistics_window,
     record_submission_event,
 )
+from app.core import drain
 from app.core.config import settings
 from app.db import session as db_session
 from app.db.course_categories import (
@@ -805,6 +806,7 @@ async def _committed_upload_reference_count(object_name: str) -> int:
         return int(archive_count) + int(submission_count)
 
 
+@drain.observed("compensation")
 async def _compensate_failed_upload(object_name: str, minio_client) -> None:
     try:
         reference_count = await _committed_upload_reference_count(object_name)
@@ -822,7 +824,8 @@ async def _compensate_failed_upload(object_name: str, minio_client) -> None:
         return
 
     try:
-        await asyncio.to_thread(
+        await drain.in_thread(
+            "storage",
             minio_client.remove_object,
             settings.MINIO_BUCKET_NAME,
             object_name,
@@ -920,7 +923,8 @@ async def _apply_owner_pending_submission_edit(
                 bucket_name=settings.MINIO_BUCKET_NAME,
             )
             try:
-                old_version_id = await asyncio.to_thread(
+                old_version_id = await drain.in_thread(
+                    "storage",
                     storage.capture_version_id,
                     old_object_name,
                 )
@@ -938,7 +942,8 @@ async def _apply_owner_pending_submission_edit(
             )
             with staged.path.open("rb") as file_data:
                 put_task = asyncio.create_task(
-                    asyncio.to_thread(
+                    drain.in_thread(
+                        "storage",
                         minio_client.put_object,
                         bucket_name=settings.MINIO_BUCKET_NAME,
                         object_name=new_object_name,
@@ -1268,7 +1273,8 @@ async def upload_archive(
             minio_client = get_minio_client()
             with staged.path.open("rb") as file_data:
                 put_task = asyncio.create_task(
-                    asyncio.to_thread(
+                    drain.in_thread(
+                        "storage",
                         minio_client.put_object,
                         bucket_name=settings.MINIO_BUCKET_NAME,
                         object_name=object_name,

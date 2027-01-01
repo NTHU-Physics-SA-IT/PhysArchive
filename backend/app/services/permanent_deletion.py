@@ -27,6 +27,7 @@ from app.api.services.archive_submission_lifecycle import (
     detach_archive_submission_events,
     is_archive_submission_trashed,
 )
+from app.core import drain
 from app.models.models import (
     Archive,
     ArchiveDiscussionMessage,
@@ -1144,6 +1145,7 @@ async def _finalize_plan(
     await db.flush()
 
 
+@drain.observed("cleanup")
 async def process_one_permanent_deletion(
     db: SQLModelAsyncSession,
     *,
