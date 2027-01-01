@@ -564,7 +564,7 @@ describe('ArchiveView', () => {
           expect(cardStyle.overflowX).toBe('visible')
           expect(cardStyle.overflowY).toBe('visible')
         } else {
-          expect(cardStyle.overflow).toBe('')
+          expect(cardStyle.overflow).toBe('visible')
           expect(cardStyle.isolation).toBe('auto')
         }
         expect(main.classes()).toContain('overflow-auto')
