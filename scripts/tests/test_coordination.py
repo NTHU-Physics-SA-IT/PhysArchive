@@ -456,7 +456,7 @@ def test_ruleset_auditor_exposes_only_exact_get(monkeypatch: pytest.MonkeyPatch)
     assert auditor.ruleset() == _ruleset()
     expected_url = (
         "https://api.github.test/repos/"
-        + "NTHU-Physics-SA-IT/PastExamWeb_PHY/rulesets/21226609"
+        + "NTHU-Physics-SA-IT/PhysArchive/rulesets/21226609"
     )
     assert observed == [
         (
@@ -469,6 +469,24 @@ def test_ruleset_auditor_exposes_only_exact_get(monkeypatch: pytest.MonkeyPatch)
     assert not hasattr(auditor, "post")
     assert not hasattr(auditor, "patch")
     assert not hasattr(auditor, "delete")
+
+
+def test_lifecycle_client_accepts_only_current_repository_name() -> None:
+    client = coordination.RefLifecycleClient(
+        api_url="https://api.github.test",
+        repository="NTHU-Physics-SA-IT/PhysArchive",
+        token="redacted-test-token",
+    )
+    assert client.repository == "NTHU-Physics-SA-IT/PhysArchive"
+
+    with pytest.raises(
+        coordination.CoordinationError, match="identity is not authorized"
+    ):
+        coordination.RefLifecycleClient(
+            api_url="https://api.github.test",
+            repository="NTHU-Physics-SA-IT/PastExamWeb_PHY",
+            token="redacted-test-token",
+        )
 
 
 def test_actions_reader_is_separate_exact_read_only(
@@ -506,7 +524,7 @@ def test_actions_reader_is_separate_exact_read_only(
     assert reader.successful_main_ci(MAIN_SHA)
     expected_url = (
         "https://api.github.test/repos/NTHU-Physics-SA-IT/"
-        + "PastExamWeb_PHY/actions/workflows/main.yml/runs?"
+        + "PhysArchive/actions/workflows/main.yml/runs?"
         + "branch=main&event=push&status=completed&per_page=20"
     )
     assert observed == [
