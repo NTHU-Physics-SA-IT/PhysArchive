@@ -4,6 +4,7 @@ from fastapi import FastAPI
 from starlette.middleware.sessions import SessionMiddleware
 
 from app.api.api import api_router
+from app.core import drain
 from app.core.config import settings
 from app.db.init_db import init_db
 from app.services.login_rate_limiter import create_login_rate_limiter
@@ -23,6 +24,8 @@ app = FastAPI(title="Past Exam API", docs_url=None, redoc_url=None)
 # )
 
 app.add_middleware(SessionMiddleware, secret_key=settings.SECRET_KEY, max_age=3600)
+if settings.DRAIN_TELEMETRY_ENABLED:
+    app.add_middleware(drain.DrainMiddleware)
 
 app.include_router(api_router)
 
@@ -38,10 +41,14 @@ async def on_startup():
     validate_nthu_dev_mock_configuration()
     await init_db()
     app.state.login_rate_limiter = create_login_rate_limiter()
+    if settings.DRAIN_TELEMETRY_ENABLED:
+        drain.start("web")
 
 
 @app.on_event("shutdown")
 async def on_shutdown():
+    if settings.DRAIN_TELEMETRY_ENABLED:
+        await drain.stop()
     limiter = getattr(app.state, "login_rate_limiter", None)
     if limiter is not None:
         await limiter.aclose()

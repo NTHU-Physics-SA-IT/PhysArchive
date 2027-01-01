@@ -20,6 +20,8 @@ from typing import Any, BinaryIO
 
 from fastapi import UploadFile
 
+from app.core import drain
+
 MAX_PDF_BYTES = 20 * 1024 * 1024
 MAX_PDF_PAGES = 200
 MAX_PDF_OBJECTS = 50_000
@@ -228,7 +230,7 @@ async def stage_pdf_upload(upload: UploadFile) -> StagedPdf:
         os.chmod(path, 0o600)
         await upload.seek(0)
         copy_task = asyncio.create_task(
-            asyncio.to_thread(_copy_limited, upload.file, path)
+            drain.in_thread("staging", _copy_limited, upload.file, path)
         )
         try:
             size = await asyncio.shield(copy_task)
@@ -247,6 +249,13 @@ async def stage_pdf_upload(upload: UploadFile) -> StagedPdf:
 
 @asynccontextmanager
 async def validated_pdf_upload(upload: UploadFile) -> AsyncIterator[StagedPdf]:
+    with drain.activity("staging"):
+        async with _validated_pdf_upload(upload) as staged:
+            yield staged
+
+
+@asynccontextmanager
+async def _validated_pdf_upload(upload: UploadFile) -> AsyncIterator[StagedPdf]:
     staged: StagedPdf | None = None
     sanitized: StagedPdf | None = None
     try:
