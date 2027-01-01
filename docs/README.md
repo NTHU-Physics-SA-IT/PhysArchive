@@ -27,6 +27,7 @@ it is not current operating authority merely because this index retains it.
 | --- | --- | --- | --- |
 | [`../README.md`](../README.md) | Public project overview | Active | Not a complete internal runbook. |
 | [`../AGENTS.md`](../AGENTS.md) | Repository Agent constraints | Active | Applies to Agent work in this repository. |
+| [`../CLAUDE.md`](../CLAUDE.md) | Claude Code entry point | Active | Imports `AGENTS.md`; adds only Claude-specific notes. |
 | [`../CONTRIBUTING.md`](../CONTRIBUTING.md) | Human contribution, PR, CI, and release gates | Active | Human contributor workflow. |
 | [`../.agents/skills/pastexam-web/SKILL.md`](../.agents/skills/pastexam-web/SKILL.md) | PastExamWeb_PHY task routing and workflow | Active | Does not store project facts; follows `AGENTS.md` and canonical documents. |
 | [`development/local-environment.md`](development/local-environment.md) | Local environment identities and safe Compose boundaries | Active | Canonical local environment contract; not a recovery runbook. |

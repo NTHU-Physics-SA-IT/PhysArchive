@@ -165,6 +165,9 @@ Do not guess which observed behavior should become the product invariant.
 - Use the canonical local environment and identities documented in
   [Local development environment](docs/development/local-environment.md).
   Do not create a vaguely named second Compose project to bypass a failure.
+- Start ad hoc temporary containers with `--rm`. Repository scripts that manage
+  their own container lifecycle are exempt. Remove only resources the task
+  created, by exact name or ID; never use a broad prune.
 - Keep migrations additive and reversible when practical. Never rewrite
   applied migration history, mutate production data implicitly, or use direct
   Alembic commands in place of the guarded process in
@@ -232,6 +235,8 @@ Report:
   applicable;
 - unresolved conflicts and residual risks;
 - commit, push, and merge status;
+- Docker containers, images, volumes, and networks created by the task, and
+  whether each was removed or kept and why ("None" if none were created);
 - final working-tree state.
 
 Do not claim visual, test, build, migration, deployment, or CI success without
@@ -243,6 +248,9 @@ evidence.
 - Review the full diff and exact staged diff first; stage only task-owned files.
 - Keep each commit to one purpose and use a focused Conventional Commit
   message.
+- Do not add AI attribution to commits or pull requests, whichever tool is
+  used. This covers AI `Co-Authored-By` trailers, session links, and
+  "Generated with ..." text. Credit for human co-authors is unaffected.
 - Never mix existing unrelated changes into a commit.
 - Never force-push, merge without authorization, rewrite published history,
   reset, clean, or bypass hooks to complete a task.
