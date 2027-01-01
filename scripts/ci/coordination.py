@@ -1,4 +1,4 @@
-"""Minimal protected coordination lifecycle for PastExamWeb_PHY.
+"""Minimal protected coordination lifecycle for PhysArchive.
 
 The human supplies only an operation and a short name. Protected-main workflow
 code resolves main, validates the integration ruleset, creates all machine
@@ -31,7 +31,7 @@ SHA_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 UUID_PATTERN = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 )
-EXPECTED_REPOSITORY = "NTHU-Physics-SA-IT/PastExamWeb_PHY"
+EXPECTED_REPOSITORY = "NTHU-Physics-SA-IT/PhysArchive"
 EXPECTED_RULESET_NAME = "trusted-integration-lifecycle"
 EXPECTED_CHECKS = {
     ("check-branch", 15368),
