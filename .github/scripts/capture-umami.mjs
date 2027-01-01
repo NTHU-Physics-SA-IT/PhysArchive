@@ -36,6 +36,10 @@ targetUrl.searchParams.set("date", UMAMI_SCREENSHOT_DATE);
 const outputDirectory = "dist/umami-assets";
 const deviceScaleFactor = 2;
 
+// Umami draws charts on a canvas (Chart.js) or as SVG (Recharts), depending on
+// its release. The child combinator keeps legend and page icons from matching.
+const CHART_SELECTOR = "canvas, .recharts-wrapper > svg.recharts-surface";
+
 await mkdir(outputDirectory, { recursive: true });
 
 const browser = await chromium.launch();
@@ -101,6 +105,49 @@ async function findKpiBox(page, chartBox) {
       height: best.height,
     };
   }, chartBox);
+}
+
+async function waitForChart(page) {
+  const chart = page
+    .locator(CHART_SELECTOR)
+    .filter({ visible: true })
+    .first();
+  await chart.waitFor({ state: "visible", timeout: 30000 });
+
+  // An SVG surface is visible before its series are, so wait for a drawn mark.
+  await chart.evaluate(async (element) => {
+    if (element.tagName.toLowerCase() === "canvas") return;
+    const hasDrawnSeries = () =>
+      [
+        ...element.querySelectorAll(
+          ".recharts-bar-rectangle path, path.recharts-line-curve",
+        ),
+      ].some((mark) => {
+        const { width, height } = mark.getBoundingClientRect();
+        return width > 0 && height > 0;
+      });
+    const deadline = Date.now() + 15000;
+    while (!hasDrawnSeries()) {
+      if (Date.now() >= deadline) {
+        throw new Error("Umami chart rendered without any data series.");
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  });
+  return chart;
+}
+
+async function dismissChartTooltip(page) {
+  // Choosing the date range can leave the pointer over the chart.
+  await page.mouse.move(0, 0);
+  await page.waitForFunction(
+    () =>
+      [...document.querySelectorAll(".recharts-tooltip-wrapper")].every(
+        (tooltip) => getComputedStyle(tooltip).visibility === "hidden",
+      ),
+    undefined,
+    { timeout: 5000 },
+  );
 }
 
 async function navigateSafely(page, url, phase) {
@@ -318,14 +365,14 @@ async function capture(theme, output) {
       `,
     });
 
-    const chartCanvas = page.locator("canvas:visible").first();
-    await chartCanvas.waitFor({ state: "visible", timeout: 30000 });
+    const chart = await waitForChart(page);
+    await dismissChartTooltip(page);
     await page.evaluate(() => document.fonts.ready);
     await page.waitForTimeout(1500);
 
     const upstreamChartRegion = page
       .locator('div[style*="min-height: 520px"]')
-      .filter({ has: page.locator("canvas") })
+      .filter({ has: page.locator(CHART_SELECTOR) })
       .first();
     let chartBox = null;
     if (
@@ -334,7 +381,7 @@ async function capture(theme, output) {
     ) {
       chartBox = await upstreamChartRegion.boundingBox();
     }
-    chartBox ??= await chartCanvas.boundingBox();
+    chartBox ??= await chart.boundingBox();
     if (!chartBox || chartBox.width <= 0 || chartBox.height <= 0) {
       throw new Error("Umami chart has invalid dimensions.");
     }
