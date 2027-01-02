@@ -151,7 +151,26 @@ describe('Wish Pool focused interactions', () => {
     homepageSloganServiceMock.submit.mockReset().mockResolvedValue({ data: { id: 12 } })
   })
 
+  // jsdom rejects capture for synthetic pointers, so track it here instead.
+  let capturedPointers
+  let pointerCaptureSpies
+  beforeEach(() => {
+    capturedPointers = new Set()
+    pointerCaptureSpies = [
+      vi
+        .spyOn(Element.prototype, 'setPointerCapture')
+        .mockImplementation((pointerId) => capturedPointers.add(pointerId)),
+      vi
+        .spyOn(Element.prototype, 'hasPointerCapture')
+        .mockImplementation((pointerId) => capturedPointers.has(pointerId)),
+      vi
+        .spyOn(Element.prototype, 'releasePointerCapture')
+        .mockImplementation((pointerId) => capturedPointers.delete(pointerId)),
+    ]
+  })
+
   afterEach(() => {
+    pointerCaptureSpies.forEach((spy) => spy.mockRestore())
     vi.unstubAllGlobals()
   })
 
@@ -1054,12 +1073,14 @@ describe('Wish Pool focused interactions', () => {
       clientX: 60,
       clientY: 45,
     })
+    expect([...capturedPointers]).toEqual([1])
     dispatchPointer(stage.element, 'pointerup', {
       pointerId: 1,
       pointerType: 'mouse',
       clientX: 60,
       clientY: 45,
     })
+    expect(capturedPointers.size).toBe(0)
     await wish.trigger('click')
 
     expect(wrapper.vm.selected).toBeNull()
